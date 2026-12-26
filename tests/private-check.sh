@@ -4,17 +4,30 @@
 #   tests/private-check.sh                           keys, home folders, tailnets, private addresses
 #   PRIVATE_TERMS=$'word\nother' tests/private-check.sh    these words too, one regex per line
 #
-# In CI, PRIVATE_TERMS is an Actions secret. A list of private names in the
-# repo would publish them. The output is only file:line, because CI logs are
-# public too.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 self=tests/private-check.sh
+tree=()
+if (( $# )); then
+  [[ $# == 1 && $1 =~ ^[0-9a-f]{40}$ ]] || exit 2
+  git cat-file -e "$1^{commit}"
+  tree=("$1")
+  paths=(ls-tree -rz --name-only "$1")
+else
+  paths=(ls-files -z)
+fi
+git "${paths[@]}" | while IFS= read -r -d '' path; do
+  if [[ /$path/ == */.local/* || $path == *-HANDOFF.md ]]; then
+    echo 'private-check: local project state must stay out of Git' >&2
+    exit 1
+  fi
+done
 found=0
 check() { # check <kind> <git grep flags and pattern...>
   local kind=$1 hits
   shift
-  hits=$(git grep -nI "$@" -- . ":!$self" | cut -d: -f1,2 || true)
+  hits=$(git -c grep.threads=2 grep -nI "$@" ${tree[@]+"${tree[@]}"} -- . ":!$self" |
+    sed -E 's/^[0-9a-f]{40}://' | cut -d: -f1,2) || [[ $? == 1 ]] || exit 2
   [[ -n $hits ]] || return 0
   sed "s|^|$kind: |" <<<"$hits"
   found=1

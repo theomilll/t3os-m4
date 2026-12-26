@@ -6,9 +6,10 @@
 size=1440x900
 conf=$HOME/.config/t3os
 cache=$HOME/.cache/t3os
-art=/usr/local/share/t3os
+art=${T3OS_GUEST_ROOT:-/usr/local}/share/t3os
+settings=${T3OS_GUEST_ROOT:-}/etc/xdg/t3os
 mkdir -p "$cache"
-xrdb -nocpp -merge /etc/xdg/t3os/Xresources
+xrdb -nocpp -merge "$settings/Xresources"
 
 if [ -s "$conf/wallpaper.png" ]; then
   image=$cache/wallpaper.png
@@ -31,4 +32,4 @@ else
   image=$art/desktop.png
 fi
 feh --no-fehbg --bg-fill "$image"
-exec tint2 -c /etc/xdg/t3os/tint2rc
+exec tint2 -c "$settings/tint2rc"

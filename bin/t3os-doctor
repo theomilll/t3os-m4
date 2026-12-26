@@ -30,11 +30,13 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -173,12 +175,16 @@ def t3_home(service_env: List[str], home: Path) -> Path:
 class Box:
     """What every check needs to know about the box it runs on."""
 
-    def __init__(self) -> None:
+    def __init__(self, guest: bool = False) -> None:
         self.system = platform.system()
         self.linux = self.system == "Linux"
         self.home = Path.home()
         self.user = pwd.getpwuid(os.getuid())
         self.plain = dict(os.environ)  # what sshd gives a non-interactive command
+        if guest:
+            self.env = self.plain
+            self.path = self.env.get("PATH", "")
+            return
         shell = ["bash", "-lc"] if self.linux else ["zsh", "-lic"]
         code = 'import json,os;print("T3ENV"+json.dumps(dict(os.environ)))'
         _, out, _ = run(shell + [f"exec '{sys.executable}' -c '{code}'"], timeout=15)
@@ -522,9 +528,9 @@ def shell_claude(box: Box) -> Result:
 
 
 @check("shell", "plain-path")
-def shell_plain_path(box: Box) -> Result:
+def shell_plain_path(box: Box, label: str = "plain ssh") -> Result:
     missing = [t for t in PLAIN_TOOLS if not shutil.which(t, path=box.plain.get("PATH", ""))]
-    return (FAIL, "not on the plain ssh PATH: " + ", ".join(missing)) if missing else (OK, "")
+    return (FAIL, f"not on the {label} PATH: " + ", ".join(missing)) if missing else (OK, "")
 
 
 @check("shell", "node")
@@ -713,16 +719,21 @@ def screen_control(box: Box) -> Result:
     return (WARN, "missing " + ", ".join(missing)) if missing else (OK, "")
 
 
+def list_spaces(path: str) -> dict:
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(3)
+        conn.connect(path)
+        conn.sendall(b'{"op": "list"}\n')
+        with conn.makefile() as reply:
+            return json.loads(reply.readline())["spaces"]
+
+
 @check("screen", "spaces", linux_only=True)
 def screen_spaces(box: Box) -> Result:
     if not Path("/usr/local/bin/t3os-space").exists():
         return FAIL, "no t3os-space: all agents share one screen"
     try:
-        with socket.socket(socket.AF_UNIX) as conn:
-            conn.settimeout(3)
-            conn.connect(SPACES_SOCK)
-            conn.sendall(b'{"op": "list"}\n')
-            live = json.loads(conn.makefile().readline())["spaces"]
+        live = list_spaces(SPACES_SOCK)
     except (OSError, ValueError, KeyError) as error:
         return FAIL, f"no answer from the space daemon at {SPACES_SOCK} ({error}): no agent can get a screen"
     if not live:
@@ -1155,6 +1166,208 @@ def limits_git_tmp_packs(box: Box) -> Result:
     return (FAIL if size > 50e9 else WARN), f"{count} leftover git tmp_pack files, {gb(size)}"
 
 
+def guest_platform(box: Box) -> Result:
+    if not box.linux or platform.machine() != "aarch64":
+        return FAIL, "expected native Linux aarch64"
+    rc, arch, _ = run(["dpkg", "--print-architecture"], env=box.env)
+    if rc != 0 or arch.strip() != "arm64":
+        return FAIL, "expected arm64 packages from dpkg"
+    release = dict(re.findall(r'^(ID|VERSION_ID)="?([^"\n]+)"?$', read("/etc/os-release"), re.M))
+    if release != {"ID": "ubuntu", "VERSION_ID": "26.04"}:
+        return FAIL, "expected Ubuntu 26.04"
+    return OK, "Ubuntu 26.04 Linux aarch64, arm64 packages"
+
+
+def guest_cli(box: Box, name: str) -> Result:
+    path = box.which(name)
+    if not path:
+        return FAIL, f"missing {name} on PATH"
+    exe = Path(path).resolve()
+    if name == "t3" and exe.name == "launch":
+        exe = exe.parent / "t3-linux-arm64/t3"
+    if not exe.is_file() or not os.access(exe, os.X_OK):
+        return FAIL, f"missing executable for {name}"
+    with exe.open("rb") as binary:
+        header = binary.read(20)
+    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\xb7\x00":
+        return FAIL, f"{name} is not an ARM64 binary"
+    if run([path, "--version"], env=box.env)[0] != 0:
+        return FAIL, f"{name} version check failed"
+    return OK, "ARM64 version check passed"
+
+
+def guest_spaces(box: Box) -> Result:
+    directory = Path(box.env.get("T3OS_SPACES", ""))
+    if not directory.is_absolute():
+        return FAIL, "missing guest T3OS_SPACES directory"
+    path = directory / "ctl.sock"
+    try:
+        info = path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return FAIL, "expected a private space daemon socket owned by this user"
+        live = list_spaces(str(path))
+        if isinstance(live, dict):
+            return OK, f"space daemon answered, private screens: {len(live)}"
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return FAIL, "no valid response from the guest space daemon"
+
+
+GUEST_DESKTOP = "lib/t3os/desktop_mcp.py"
+GUEST_SCREEN_TOOLS = {"screen_info", "screenshot", "open_url", "launch"}
+GUEST_SCREEN_COMMANDS = ("xdotool", "import", "xprop", "xwininfo", "xdpyinfo", "xmodmap", "xauth", "Xvfb", "openbox")
+
+
+def guest_settings(home: Path, filename: str) -> str:
+    with ExitStack() as files:
+        fd = None
+        for part, flags in ((home.parent, os.O_DIRECTORY), (home.name, os.O_DIRECTORY), (filename, os.O_NONBLOCK)):
+            fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | flags, dir_fd=fd)
+            files.callback(os.close, fd)
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise PermissionError
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise PermissionError
+        with open(fd, encoding="utf-8", closefd=False) as config:
+            return config.read()
+
+
+def guest_desktop_config(box: Box, root: Path, provider: str) -> Result:
+    base = root.parent.parent
+    current = base / "current"
+    home = base / "state" / provider
+    codex = provider == "codex"
+    variable = "CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR"
+    if root.parent.name != "releases" or box.env.get(variable) != str(home):
+        return FAIL, f"expected {variable} to use the private provider directory"
+    if root.resolve(strict=True) != root or not current.is_symlink() or base / current.readlink() != root:
+        return FAIL, "desktop MCP needs the current link to point to this release"
+    hook = str(current / "lib/t3os/agent-shell.sh")
+    try:
+        if codex:
+            import tomllib
+            config = tomllib.loads(guest_settings(home, "config.toml"))
+            server = config.get("mcp_servers", {}).get("desktop")
+            environment = config.get("shell_environment_policy", {}).get("set", {})
+            if config.get("features", {}).get("shell_snapshot") is not False:
+                return FAIL, "expected Codex shell snapshots to be off for per-session displays"
+        else:
+            config = json.loads(guest_settings(home, ".claude.json"))
+            settings = json.loads(guest_settings(home, "settings.json"))
+            environment = settings.get("env", {})
+            groups = settings.get("hooks", {}).get("SessionStart", [])
+            if settings.get("disableAllHooks", False) is not False or not any(
+                    entry.get("type") == "command" and f"'. {hook}'" in entry.get("command", "")
+                    and '"$CLAUDE_ENV_FILE"' in entry["command"]
+                    for group in groups for entry in group.get("hooks", [])):
+                return FAIL, "expected the Claude SessionStart hook for this release"
+            disabled = config.get("disabledMcpServers", [])
+            if not isinstance(disabled, list) or not all(isinstance(name, str) for name in disabled):
+                return FAIL, "invalid list of disabled MCP servers"
+            if "desktop" in disabled:
+                return FAIL, "desktop MCP is disabled"
+            server = config.get("mcpServers", {}).get("desktop")
+        if environment.get("T3OS_AGENT") != provider or environment.get("BASH_ENV") != hook:
+            return FAIL, "expected the provider's shell environment for this release"
+    except ImportError:
+        return FAIL, "checking Codex settings requires Python 3.11 or newer"
+    except FileNotFoundError:
+        return FAIL, "missing desktop MCP settings"
+    except OSError:
+        return FAIL, "expected private settings owned by this user without redirects"
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        return FAIL, "invalid desktop MCP settings"
+    if not isinstance(server, dict):
+        return FAIL, "missing desktop MCP registration"
+    if server.get("enabled", True) is not True or server.get("disabled", False) is not False:
+        return FAIL, "desktop MCP is disabled"
+    script = str(current / GUEST_DESKTOP)
+    if (server.get("type", "stdio") != "stdio" or "url" in server or server.get("command") != "/usr/bin/python3"
+            or server.get("args") not in ([script], ["-B", script]) or server.get("env", {}) != {}):
+        return FAIL, "expected the packaged desktop MCP command and environment"
+    if codex:
+        for key in ("env_vars", "enabled_tools", "disabled_tools"):
+            values = server.get(key, [])
+            if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+                return FAIL, f"expected a list of names in {key}"
+        required = {"T3OS_SPACES", "T3OS_GUEST_ROOT", "XDG_RUNTIME_DIR"}
+        if not required.issubset(server.get("env_vars", [])):
+            return FAIL, "Codex must pass the private screen environment to desktop MCP"
+        if (GUEST_SCREEN_TOOLS.intersection(server.get("disabled_tools", []))
+                or not GUEST_SCREEN_TOOLS.issubset(server.get("enabled_tools", GUEST_SCREEN_TOOLS))):
+            return FAIL, "required desktop MCP tools are disabled"
+    return OK, "desktop MCP and shell configured for this release"
+
+
+def guest_probe(root: Path) -> dict:
+    box = Box(guest=True)
+
+    def time_sync() -> Result:
+        code, value, _ = run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], env=box.env)
+        if code or value.strip() not in ("yes", "no"):
+            return WARN, "cannot check local time synchronization"
+        if value.strip() == "no":
+            return WARN, "clock not synchronized"
+        return OK, "clock synchronized"
+
+    def screen_tools() -> Result:
+        missing = [name for name in GUEST_SCREEN_COMMANDS if not box.which(name)]
+        if missing:
+            return FAIL, "missing " + ", ".join(missing)
+        return OK, "desktop commands available"
+
+    def desktop() -> Result:
+        script = root / GUEST_DESKTOP
+        if not script.is_file() or script.resolve() != script:
+            return FAIL, "missing or redirected desktop MCP script"
+        tools, _ = mcp_tools(["/usr/bin/python3", str(script)], box.env)
+        if not GUEST_SCREEN_TOOLS.issubset(tools):
+            return FAIL, "desktop MCP tools/list did not return the required screen tools"
+        return OK, f"desktop MCP listed {len(tools)} tools"
+
+    def disk() -> Result:
+        free = shutil.disk_usage(root).free
+        return (OK if free >= 4 * 2**30 else FAIL), f"{free // 2**20} MiB free (minimum 4 GiB)"
+
+    def installed(path: Optional[str], expected: str, label: str) -> Result:
+        if path and Path(path).is_file() and Path(path).samefile(root / expected):
+            return OK, label
+        return FAIL, f"expected guest {label}"
+
+    checks = {
+        "manifest.platform": lambda: guest_platform(box),
+        "boot.time-sync": time_sync,
+        "limits.disk": disk,
+        "limits.open-files": lambda: limits_open_files(box),
+        "limits.watchers": lambda: limits_watchers(box),
+        **{f"tools.{tier}": lambda t=tier: tool_check(t)(box) for tier in TOOL_TIERS},
+        **{f"tools.{name}": lambda n=name: guest_cli(box, n) for name in ("codex", "claude", "t3", "node")},
+        "tools.python": lambda: tools_python(box),
+        "shell.login": lambda: shell_login(box),
+        "shell.plain-path": lambda: shell_plain_path(box, "guest"),
+        "screen.agent-shell": lambda: installed(box.env.get("BASH_ENV"), "lib/t3os/agent-shell.sh",
+                                               "agent-shell.sh in BASH_ENV"),
+        "screen.browser": lambda: installed(box.which("t3os-browser"), "bin/t3os-browser", "t3os-browser on PATH"),
+        "screen.spaces": lambda: guest_spaces(box),
+        "screen.commands": screen_tools,
+        "screen.desktop-mcp": desktop,
+        "screen.codex-desktop": lambda: guest_desktop_config(box, root, "codex"),
+        "screen.claude-desktop": lambda: guest_desktop_config(box, root, "claude"),
+    }
+    results = {}
+    for key, check_one in checks.items():
+        try:
+            status, detail = check_one()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            status, detail = FAIL, "guest check could not read a valid result"
+        results[key] = {"status": status, "detail": detail}
+        if key == "manifest.platform" and status == FAIL:
+            break
+    name = "m4" if (root / "M4").is_file() else "guest"
+    return {"name": name, "os": f"{box.system} {platform.machine()}", "checks": results}
+
+
 def probe() -> dict:
     box = Box()
     results: Dict[str, Result] = {}
@@ -1223,6 +1436,7 @@ def masker(box: str, names, user: str, private=()) -> Callable[[str], str]:
               (r"\b[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{0,4}){3,7}\b", "IP")]
     # The name of a project is private too.
     rules.append((rf"(~/(?:{'|'.join(CODE_ROOTS)}|\.t3/worktrees))/[^\s'\",;:)]+", r"\1/[redacted]"))
+    rules.append((r"(?<![\w-])(-(?:home|Users)-)[\w-]+", r"\1[redacted]"))
     # With the domain behind it: a log can have the full name when the PC knows only the short one.
     rules += [(rf"(?i)(?<![\w-]){re.escape(name)}(?:\.[\w-]+)*(?![\w-])", box)
               for name in sorted(set(names) - {"", "local", "localhost", "t3os"}, key=len, reverse=True)]
@@ -1245,7 +1459,11 @@ def mask(host: dict, number: int) -> dict:
     """A result for a public bug report: no host, user, tailnet, address or key."""
     box = f"box{number}"
     names = {host["name"].rpartition("@")[2], host.get("hostname", ""), host.get("hostname", "").split(".")[0]}
-    clean = masker(box, names, host.get("user", ""))
+    user = host.get("user", "")
+    if host["name"] in ("guest", "m4") and "T3OS_GUEST_ROOT" in os.environ:
+        names = {socket.gethostname(), socket.gethostname().split(".")[0]}
+        user = pwd.getpwuid(os.getuid()).pw_name
+    clean = masker(box, names, user)
     safe = {"name": box, "os": host.get("os", "")}
     if "error" in host:
         safe["error"] = clean(host["error"])
@@ -1279,23 +1497,36 @@ def render(hosts: List[dict], color: bool) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Check that boxes are ready for unattended agent work.")
-    parser.add_argument("hosts", nargs="*", help="SSH targets; `local` is this box (default)")
+    guest = os.environ.get("T3OS_GUEST_ROOT")
+    parser = argparse.ArgumentParser(description="Check this local T3 OS environment." if guest is not None else
+                                     "Check that boxes are ready for unattended agent work.")
+    parser.add_argument("hosts", nargs="*", help=argparse.SUPPRESS if guest is not None else
+                        "SSH targets; `local` is this box (default)")
     parser.add_argument("--json", action="store_true", help="print the full result as JSON")
     parser.add_argument("--share", action="store_true", help="JSON for a public bug report, with private names masked")
     parser.add_argument("--probe", action="store_true", help=argparse.SUPPRESS)
+    if guest is not None:
+        allowed = {"--json", "--share", "-h", "--help", "local"}
+        if not Path(guest).is_absolute() or set(sys.argv[1:]) - allowed or sys.argv[1:].count("local") > 1:
+            parser.error("This wrapper can check only the local environment.")
     args = parser.parse_args()
-    if args.probe:
-        print("T3RESULT " + json.dumps(probe()), flush=True)
-        return 0
-    source = Path(__file__).read_text()
-    targets = args.hosts or ["local"]
-    with ThreadPoolExecutor(len(targets)) as pool:
-        hosts = list(pool.map(lambda t: check_host(t, source), targets))
+    if guest is not None:
+        hosts = [guest_probe(Path(guest))]
+    else:
+        if args.probe:
+            print("T3RESULT " + json.dumps(probe()), flush=True)
+            return 0
+        source = Path(__file__).read_text()
+        targets = args.hosts or ["local"]
+        with ThreadPoolExecutor(len(targets)) as pool:
+            hosts = list(pool.map(lambda t: check_host(t, source), targets))
     if args.share:
         print(json.dumps([mask(h, n) for n, h in enumerate(hosts, 1)], indent=2))
     elif args.json:
         print(json.dumps(hosts, indent=2))
+    elif guest is not None:
+        for key, result in hosts[0]["checks"].items():
+            print(f"{key:<22} {result['status']:<4}  {result['detail']}".rstrip())
     else:
         print(render(hosts, sys.stdout.isatty() and not os.environ.get("NO_COLOR")))
     failed = any("error" in h or any(c["status"] == FAIL for c in h["checks"].values()) for h in hosts)

@@ -134,7 +134,7 @@ grep -F "($(sed 's/ (/, /; s/)$//' <<<"$release"))" "$root/stick/.cache/stage/gr
 echo "== file modes"
 # Every file from root/ must be readable by the login user.
 (cd "$root/stick/root" && find . -mindepth 1 | sed 's|^\.||') >"$work/files"
-printf '%s\n' /usr/local/share/t3os/install-linux-user.sh /usr/local/share/t3os/guide/README.md /usr/local/bin/t3os-doctor >>"$work/files"
+printf '%s\n' /usr/local/share/t3os/{install-linux-user.sh,jq-plan.sh,guide/README.md} /usr/local/bin/t3os-doctor >>"$work/files"
 bad=$(box 'while read -r f; do [ -r "$f" ] && { [ ! -d "$f" ] || [ -x "$f" ]; } || echo "$f"; done' <"$work/files")
 [[ -z $bad ]] || fail "not readable by the login user: $bad"
 box 'stat -c "%a %n" /etc/systemd/user/t3os-update-agents.timer /usr/local/bin/t3os-update-agents'

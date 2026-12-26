@@ -450,11 +450,25 @@ wait $two
 
 
 class DevToolsTests(unittest.TestCase):
+    def test_guard_precedes_writes(self):
+        for arch in ("aarch64", "riscv64"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                uname = Path(tmp, "uname")
+                uname.write_text(f'#!/bin/sh\n[ "$1" = -s ] && echo Linux || echo {arch}\n')
+                uname.chmod(0o755)
+                Path(tmp, "mkdir").symlink_to(shutil.which("mkdir"))
+                result = subprocess.run(["/bin/bash", STICK / "install-linux-user.sh"],
+                                        env={"HOME": tmp, "PATH": tmp}, text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("x86_64 Linux only", result.stderr)
+                self.assertFalse(Path(tmp, ".local").exists())
+
     def test_a_blocked_website_costs_only_its_own_tool(self):
-        stubs = dict.fromkeys("git gh delta lazygit tig rg fd jq btop tmux ffmpeg cloc tokei just hyperfine go vp pnpm npx".split(), "") | {
+        stubs = dict.fromkeys("git gh delta lazygit tig rg fd btop tmux ffmpeg cloc tokei just hyperfine go vp pnpm npx".split(), "") | {
             "uname": '[ "$1" = -s ] && echo Linux || echo x86_64',
             "bun": "mkdir -p ~/.bun/bin; cp $0 ~/.bun/bin/ccusage",
             "curl": """case "$*" in
+                *" https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64") echo stub >"$3" ;;
                 *fnm*) exit 6 ;;
                 *yt-dlp*) echo half >"$3"; exit 18 ;;
                 *opencode*) echo 'mkdir -p ~/.opencode/bin; echo >~/.opencode/bin/opencode; chmod +x ~/.opencode/bin/opencode' ;;
@@ -463,7 +477,7 @@ class DevToolsTests(unittest.TestCase):
             for name, text in stubs.items():
                 Path(tmp, name).write_text(f"#!/bin/sh\n{text}\n")
                 Path(tmp, name).chmod(0o755)
-            for name in ("bash", "cat", "chmod", "cp", "install", "mkdir", "mktemp", "rm"):
+            for name in ("bash", "cat", "chmod", "cp", "dirname", "install", "mkdir", "mktemp", "rm"):
                 Path(tmp, name).symlink_to(shutil.which(name))
             result = subprocess.run(["bash", str(STICK / "install-linux-user.sh")], text=True, capture_output=True,
                                     env={"HOME": tmp, "PATH": tmp})

@@ -13,6 +13,9 @@ the commit where an old issue stopped reproducing.
 - **Bugs.** Report one problem at a time. Include the commit, host and guest
   architectures, OS versions, steps, expected result and what actually happened.
   Remove personal details and secrets. Follow [SECURITY.md](SECURITY.md) for vulnerabilities.
+  For VM tests, review the output of `dev/guest report`. For an existing
+  Aurora system, use the [read-only check](docs/native-m4.md#check-an-existing-aurora-system).
+  Include the relevant JSON if you choose to share it. Keep raw logs private.
 - **Small fixes.** An obvious bug or incorrect instruction can go straight to a PR.
   For a larger fix, link a report that demonstrates the problem.
 - **New work.** Open a proposal here first and agree on scope with a maintainer.
@@ -47,8 +50,15 @@ git diff --cached --check
 tests/private-check.sh
 ```
 
-For code changes, review the relevant scripts first. Run focused tests in an
-isolated Linux VM. Use a suitably sized guest for the broader checks.
+For code changes, review the relevant scripts first. From a prepared checkout,
+commit locally, run `dev/guest sync`, then `dev/guest verify`. Use
+`python3 -B dev/test_bridge.py` for changes to the local desktop connection.
+For a single test on a temporary copy of committed HEAD, use
+`dev/guest source python3 -B tests/test_guest_browser.py`.
+
+The broader upstream suite includes installer, image and network tests.
+It requires separate review and an appropriately isolated Linux environment.
+Keep these commands off the Mac and out of the restricted guest workflow.
 
 ```sh
 python3 -m unittest discover tests

@@ -1,0 +1,57 @@
+{
+  "version": "1.12.0",
+  "files": {
+    "bin/vp": {
+      "size": 9226528,
+      "sha256": "e0ab8f8301e91d442986af8c3b90dc91e0765cf85dafdb482fa7c5fa3324cee7"
+    },
+    "node_modules/.pnpm/@oxfmt+binding-linux-arm64-gnu@0.84.0/node_modules/@oxfmt/binding-linux-arm64-gnu/oxfmt.linux-arm64-gnu.node": {
+      "size": 8809640,
+      "sha256": "dae16fba0d2850d7e53d6759cd77126b73394b50b87f30e3c8c22ece693c6e48",
+      "name": "@oxfmt/binding-linux-arm64-gnu",
+      "version": "0.84.0",
+      "url": "https://registry.npmjs.org/@oxfmt/binding-linux-arm64-gnu/-/binding-linux-arm64-gnu-0.84.0.tgz",
+      "integrity": "sha512-vXxxMKxUKT6hppZ0NVbIL8vRKthDCrB96x4mI08QsQjmJQCuoEL0Habvl0CbtX7c/v5CVcpn8mmY6m/wJ4v1Fg=="
+    },
+    "node_modules/.pnpm/@oxlint+binding-linux-arm64-gnu@1.99.0/node_modules/@oxlint/binding-linux-arm64-gnu/oxlint.linux-arm64-gnu.node": {
+      "size": 15417032,
+      "sha256": "912d7c9ccb729d9ff9b3941bf49e4f47ee12ba0b3031be1159db5ccc951e5153",
+      "name": "@oxlint/binding-linux-arm64-gnu",
+      "version": "1.99.0",
+      "url": "https://registry.npmjs.org/@oxlint/binding-linux-arm64-gnu/-/binding-linux-arm64-gnu-1.99.0.tgz",
+      "integrity": "sha512-esHgJhagJBzHEqBS1H6Grg4TZrZ79TWxHG+Y66Sn45qsR4R0srjkzHwbdKwaQQ3qr/fn97/t3cKzVlb6hqdsrQ=="
+    },
+    "node_modules/.pnpm/@tsrs+linux-arm64-gnu@7.1.0/node_modules/@tsrs/linux-arm64-gnu/tsrs": {
+      "size": 31563928,
+      "sha256": "223ab7e84f92e118b2e3e1d3472cb9288a8c10d7a377800b2e5d9658f199c102",
+      "name": "@tsrs/linux-arm64-gnu",
+      "version": "7.1.0",
+      "url": "https://registry.npmjs.org/@tsrs/linux-arm64-gnu/-/linux-arm64-gnu-7.1.0.tgz",
+      "integrity": "sha512-/Ej76GLto1RIHJsQIKnkCqis0aIVi6BK0Y5WE+ZOAXCTlHiOOZFoQJP4BelIF5hM3wcO430xw/SkemjiuILPJw=="
+    },
+    "node_modules/.pnpm/@voidzero-dev+vite-plus-linux-arm64-gnu@1.12.0/node_modules/@voidzero-dev/vite-plus-linux-arm64-gnu/vite-plus.linux-arm64-gnu.node": {
+      "size": 39170168,
+      "sha256": "53c0614fb96bd2a62c79449ddafbb10d6de7c6ab64fcb47422e6db969a6712b3",
+      "name": "@voidzero-dev/vite-plus-linux-arm64-gnu",
+      "version": "1.12.0",
+      "url": "https://registry.npmjs.org/@voidzero-dev/vite-plus-linux-arm64-gnu/-/vite-plus-linux-arm64-gnu-1.12.0.tgz",
+      "integrity": "sha512-Z39gdQq5m25c3KpuMzR75SILsevns+G0slRAQRTJWCy3B7b76uxKzL3C+oGpTTWNKBoKsUpTi/EwMJ9VGuy5pA=="
+    },
+    "node_modules/.pnpm/@yuku-toolchain+linux-arm64@0.30.2/node_modules/@yuku-toolchain/linux-arm64/yuku.node": {
+      "size": 1571344,
+      "sha256": "0aea080cc76b29a58f32582614560f51a7662873b4c1977773516ab1cd852f15",
+      "name": "@yuku-toolchain/linux-arm64",
+      "version": "0.30.2",
+      "url": "https://registry.npmjs.org/@yuku-toolchain/linux-arm64/-/linux-arm64-0.30.2.tgz",
+      "integrity": "sha512-/IfXZZCM1Uu9+tjMpba1NUqYsOCXg+4C2L5P8ZurcXK5tsIfsVaHhK9dXStc89GFOHVzNjGuLG1so84kwdp7Mw=="
+    },
+    "node_modules/.pnpm/lightningcss-linux-arm64-gnu@1.33.0/node_modules/lightningcss-linux-arm64-gnu/lightningcss.linux-arm64-gnu.node": {
+      "size": 8893184,
+      "sha256": "630753f910bd6235aad7d702a984c109aa723563342b8057b88f34306702b626",
+      "name": "lightningcss-linux-arm64-gnu",
+      "version": "1.33.0",
+      "url": "https://registry.npmjs.org/lightningcss-linux-arm64-gnu/-/lightningcss-linux-arm64-gnu-1.33.0.tgz",
+      "integrity": "sha512-j2v/itmy4HlNxlc6voKXYgBqNi0Ng2LShg4z7GufpEgs05P+2suBVyi9I6YHq5uoVFx9ETin3eCEhLVyXGQnKg=="
+    }
+  }
+}

@@ -1,0 +1,117 @@
+#!/usr/bin/python3 -I
+import argparse
+import json
+import os
+import signal
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import zipfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import guest_artifacts
+import m4_platform
+import m4_release
+import m4_report
+import m4_runtime as runtime
+
+
+def main():
+    parser = argparse.ArgumentParser(description="T3 OS user tools for Aurora Ubuntu on the base M4 Mac mini.")
+    verbs = parser.add_subparsers(required=True, dest="action")
+    verbs.add_parser("plan", help="show the pinned prerequisites without inspecting this computer")
+    verbs.add_parser("report", help="print a private-data-free prerequisite summary without activating tools")
+    verbs.add_parser("check", help="check the running native system without making changes")
+    check = verbs.add_parser("check-package", help="verify an application package and simulate its installation")
+    check.add_argument("file", type=Path)
+    check.add_argument("--sha256", required=True)
+    verbs.add_parser("status", help="list staged revisions and the active one")
+    prep = verbs.add_parser("prepare", help="stage and activate the installed user tools")
+    prep.add_argument("--fetch-tools", action="store_true", help="allow downloading missing pinned ARM64 runtimes")
+    verbs.add_parser("verify", help="check the active application files and runtime receipts")
+    verbs.add_parser("use", help="activate a previously verified local revision").add_argument("commit")
+    for name in ("shell", "mcp"):
+        verbs.add_parser(name)
+    doctor = verbs.add_parser("doctor", help="check the running agent environment")
+    formats = doctor.add_mutually_exclusive_group()
+    for flag in ("--share", "--json"):
+        formats.add_argument(flag, dest="args", action="store_const", const=[flag], default=[])
+    for name in ("run", "desktop", "workspace", "screen"):
+        verbs.add_parser(name).add_argument("args", nargs=argparse.REMAINDER)
+    passthrough = sys.argv[1:2] and sys.argv[1] in ("run", "desktop", "workspace", "screen")
+    options = parser.parse_args(sys.argv[1:2] if passthrough else None)
+    if passthrough:
+        options.args = sys.argv[2:]
+        if options.action in ("run", "desktop") and options.args[:1] == ["--"]:
+            options.args = options.args[1:]
+    action = options.action
+    if action == "report":
+        return m4_report.show(runtime.SOURCE)
+    if action == "plan":
+        pins = guest_artifacts.plan("arm64")
+        print(json.dumps({
+            "system": "Aurora Ubuntu 26.04 arm64", "board": m4_release.BOARD,
+            "profile": m4_release.PROFILE, "reference_build": m4_release.BUILD,
+            "kernel_page_bytes": 16384, "hardware": "not checked",
+            "packages": m4_platform.dependencies(),
+            "tools": {name: data["version"] for name, data in pins.items()},
+            "runtime_archive_bytes": sum(p["bytes"] for p in pins.values()),
+        }, indent=2))
+        return
+    if action == "run" and not options.args:
+        parser.error("run requires a command")
+    recovery = action in ("status", "use", "doctor", "screen") or (
+        action == "workspace" and options.args[:1] in (["list"], ["attach"], ["close"]))
+    base = m4_platform.native_base(strict=not recovery, require_tools=action != "check-package")
+    if action == "check-package":
+        changes = m4_platform.check_install(options.file, options.sha256)
+        print(f"Package checksum verified. The simulation selected {len(changes)} changes.")
+        print("No removals or protected changes. Nothing installed.")
+        return
+    if action == "check":
+        print("Native platform prerequisites present. Hardware behavior still requires testing.")
+        return
+    os.umask(0o077)
+    if action == "status" and not base.exists():
+        print("No staged revisions")
+        return
+    if action == "prepare":
+        for event in (signal.SIGHUP, signal.SIGTERM, signal.SIGALRM):
+            signal.signal(event, guest_artifacts.interrupted)
+        commit = runtime.source_commit()
+    with runtime.lock(base, action):
+        if action == "prepare":
+            runtime.prepare(base, commit, fetch=options.fetch_tools)
+            vite = guest_artifacts.plan("arm64")["vp"]["version"]
+            if not (base / "state/vite-plus" / vite).is_dir():
+                print("Vite+ needs initialization. Run t3os-m4 prepare --fetch-tools before using vp.", file=sys.stderr)
+            print(f"Active revision {commit}")
+        elif action == "use":
+            release = runtime.verify_release(base, options.commit)
+            runtime.select(base, release)
+            print(f"Active revision {release.name}")
+        elif action == "status":
+            current = runtime.current(base)
+            for directory in sorted((base / "releases").iterdir()):
+                if runtime.ID.fullmatch(directory.name):
+                    print(directory.name, "active" if directory == current else "staged")
+        elif action == "verify":
+            current = runtime.current(base)
+            if not current:
+                raise ValueError("No active T3 OS revision")
+            runtime.verify_release(base, current.name)
+            print(f"Verified user tools for {current.name}")
+        else:
+            command = runtime.command(base, action, getattr(options, "args", []))
+            os.execv(command[0], command)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError, tarfile.TarError, zipfile.BadZipFile) as error:
+        sys.exit(str(error) if isinstance(error, ValueError) else
+                 f"T3 OS command failed ({type(error).__name__}). Check the platform and staged release.")

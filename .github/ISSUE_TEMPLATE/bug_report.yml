@@ -12,7 +12,7 @@ body:
     id: version
     attributes:
       label: Commit
-      description: Run `git rev-parse --short HEAD` in the checkout.
+      description: Use the commit in the test report or run `git rev-parse --short HEAD` in the checkout.
     validations:
       required: true
   - type: input
@@ -22,6 +22,14 @@ body:
       description: Include the hardware model, operating systems, CPU architectures and VM software if applicable.
     validations:
       required: true
+  - type: textarea
+    id: checks
+    attributes:
+      label: Test report
+      description: |
+        For the VM, run `dev/guest report`. For the M4 tester kit, run `python3 -IB check.py`.
+        Review the JSON before pasting it. Keep logs and identifying details private.
+      render: json
   - type: textarea
     id: steps
     attributes:

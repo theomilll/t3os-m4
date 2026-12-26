@@ -131,6 +131,16 @@ class ParserTests(unittest.TestCase):
                                  capture_output=True, text=True, check=True).stdout
             self.assertEqual(out.splitlines(), ["box box box: on box. Next, attic-pc-2 and [redacted]"] * 2, seed)
 
+    def test_claude_project_folders_hide_the_encoded_user_and_project(self):
+        clean = doctor.masker("box", {"attic"}, "octocat")
+        self.assertEqual(clean("/tmp/claude-1000/-home-octocat-Code-my-shop/tasks/a.output"),
+                         "/tmp/claude-1000/-home-[redacted]/tasks/a.output")
+        projects = "-home-octocat--t3-worktrees-shop\n'/Users/octocat/.claude/projects/-Users-octocat-src-shop'"
+        self.assertEqual(clean(projects),
+                         "-home-[redacted]\n'~/.claude/projects/-Users-[redacted]'")
+        plain = "tool --home-dir /srv -home, the user-home-page"
+        self.assertEqual(clean(plain), plain)
+
     def test_t3_home_follows_the_service(self):
         home = Path("/home/octocat")
         self.assertEqual(doctor.t3_home(["PATH=/bin", "T3CODE_HOME=/srv/t3"], home), Path("/srv/t3"))

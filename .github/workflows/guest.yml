@@ -1,0 +1,46 @@
+name: Ubuntu guest tools
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: guest-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tools:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - runner: ubuntu-26.04-arm
+            machine: aarch64
+            arch: arm64
+          - runner: ubuntu-26.04
+            machine: x86_64
+            arch: amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check runner and install Ubuntu tools
+        run: |
+          test "$(uname -m)" = "${{ matrix.machine }}"
+          test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
+          package=$(bash stick/jq-plan.sh "$(uname -m)")
+          test "$package" = "jq:${{ matrix.arch }}"
+          sudo apt-get update -q -o APT::Update::Error-Mode=any
+          python3 dev/ubuntu_tools.py check "${{ matrix.arch }}"
+          sudo apt-get install -y --no-install-recommends "$package" binutils file shellcheck
+      - name: Check committed source and test the exported tree twice
+        run: |
+          set -euo pipefail
+          tests/private-check.sh "$GITHUB_SHA"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          git archive "$GITHUB_SHA" | tar -xf - -C "$work"
+          cd "$work"
+          grep -Fx "commit=$GITHUB_SHA" VERSION
+          tests/guest-smoke.sh "${{ matrix.arch }}"
+          tests/guest-smoke.sh "${{ matrix.arch }}"

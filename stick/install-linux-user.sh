@@ -8,6 +8,11 @@
 # lists what is missing.
 set -uo pipefail
 
+if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
+  printf 'This installer is for x86_64 Linux only.\n' >&2
+  exit 1
+fi
+
 BIN="$HOME/.local/bin"
 mkdir -p "$BIN"
 export PATH="$BIN:$HOME/.bun/bin:$HOME/.local/share/pnpm/bin:$HOME/.local/share/vite-plus/bin:$HOME/.opencode/bin:$HOME/.vite-plus/bin:$PATH"
@@ -15,11 +20,6 @@ export PATH="$BIN:$HOME/.bun/bin:$HOME/.local/share/pnpm/bin:$HOME/.local/share/
 log() { printf '\n==> %s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
 have() { command -v "$1" >/dev/null 2>&1; }
-
-if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
-  printf 'This installer is for x86_64 Linux only.\n' >&2
-  exit 1
-fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -48,7 +48,8 @@ install_file() {
 
 if ! have jq; then
   log "Installing jq (needed to resolve GitHub releases)"
-  install_file jq "https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64"
+  jq_url="$(bash "$(dirname "$0")/jq-plan.sh" "$(uname -m)" github)" || exit 1
+  install_file jq "$jq_url"
 fi
 
 if ! have delta; then

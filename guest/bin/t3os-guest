@@ -1,0 +1,191 @@
+#!/usr/bin/python3
+from contextlib import contextmanager, suppress
+import os
+from pathlib import Path
+import resource
+import runpy
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = ROOT.parents[1]
+closing = False
+
+
+def environment(runtime):
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if 0 <= soft < 65536 and (hard < 0 or hard >= 65536):
+        resource.setrlimit(resource.RLIMIT_NOFILE, (65536, hard))
+    for name in ("DISPLAY", "XAUTHORITY", "T3OS_DISPLAY", "T3OS_SCREEN", "SSH_AUTH_SOCK", "TMUX", "TMUX_PANE"):
+        os.environ.pop(name, None)
+    modules = ROOT / "node_modules"
+    if not modules.is_dir():
+        modules = BASE / "node_modules"
+    go = BASE / "state/go"
+    cargo = BASE / "state/cargo"
+    os.environ.update(
+        T3OS_GUEST_ROOT=str(ROOT),
+        T3OS_SPACES=str(runtime),
+        PATH=f"{ROOT}/bin:{ROOT}/runtime-bin:{modules}/.bin:/usr/local/bin:/usr/bin:/bin:{go}/bin:{cargo}/bin",
+        GOPATH=str(go), GOBIN=str(go / "bin"), CARGO_HOME=str(cargo),
+        NODE_PATH=str(modules),
+        T3OS_BROWSER=os.environ.get("T3OS_BROWSER", "auto"),
+        BASH_ENV=str(ROOT / "lib/t3os/agent-shell.sh"),
+        XDG_DATA_DIRS=f"{ROOT}/share:/usr/local/share:/usr/share",
+        FONTCONFIG_FILE=str(ROOT / "etc/fonts.conf"),
+        T3CODE_HOME=str(BASE / "state/t3"),
+        T3CODE_HOST="127.0.0.1", T3CODE_NO_BROWSER="true",
+        CODEX_HOME=str(BASE / "state/codex"),
+        CLAUDE_CONFIG_DIR=str(BASE / "state/claude"),
+        VP_HOME=str(BASE / "state/vite-plus"),
+        VP_SELF_SETUP_NO_MODIFY_PATH="1", VP_ENV_FORBIDDEN="1",
+        MAKEFLAGS="-j2", CARGO_BUILD_JOBS="2", GOMAXPROCS="2", LP_NUM_THREADS="2",
+        MAGICK_THREAD_LIMIT="2", PYTHONDONTWRITEBYTECODE="1",
+    )
+    if Path("/opt/google/chrome/.t3os-sha256").is_file() or (
+            (ROOT / "M4").is_file() and os.access("/opt/google/chrome/chrome", os.X_OK)):
+        os.environ["PATH"] = f"{ROOT}/chrome-bin:" + os.environ["PATH"]
+
+
+def ignore_signals():
+    global closing
+    closing = True
+
+
+def terminate(signum, frame):
+    if not closing:
+        ignore_signals()
+        raise SystemExit(128 + signum)
+
+
+def run_command(argv):
+    interactive = sys.stdin.isatty()
+    unit = Path(os.environ["T3OS_SPACES"]).name + "work.scope"
+    argv = ["systemd-run", "--user", "--scope", "--collect", "--quiet", "--expand-environment=no", "--unit", unit,
+            "-p", "TimeoutStopSec=5s", "--", *argv]
+    process = subprocess.Popen(argv, start_new_session=not interactive)
+    try:
+        while True:
+            with suppress(subprocess.TimeoutExpired):
+                return process.wait(timeout=1)
+    finally:
+        if process.returncode is None:
+            send = os.kill if interactive else os.killpg
+            with suppress(ProcessLookupError):
+                send(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    send(process.pid, signal.SIGKILL)
+                process.wait()
+
+
+def desktop(space, command):
+    screens = space["SPACES"]
+    m4 = (ROOT / "M4").is_file()
+    n = screens.create("M4 desktop" if m4 else "Guest desktop")
+    try:
+        os.environ.update(DISPLAY=space["display"](n), XAUTHORITY=screens.auth_paths[n],
+                          T3OS_SCREEN="terminal " + space["display"](n))
+        hint = "Run t3os-m4 screen list" if m4 else f"From the host run dev/guest capture {100 + n}"
+        print(f"Private desktop {space['display'](n)}. {hint}", file=sys.stderr)
+        return run_command(command or ["bash", "--norc", "-i"])
+    finally:
+        ignore_signals()
+        screens.destroy(n)
+
+
+@contextmanager
+def runtime_directory(parent):
+    with tempfile.TemporaryDirectory(prefix="t3os", dir=parent) as directory, \
+            tempfile.TemporaryDirectory(prefix=".profiles-", dir=BASE / "state") as profiles:
+        prefix = Path(directory).name
+        os.environ["T3OS_BROWSER_DIR"] = profiles
+        cleanup = """
+            if ! read -r finished; then
+                timeout 25 systemctl --user stop "$1"space*.slice "$1"work*.scope
+                rm -rf -- "$2" "$3"
+            fi
+        """
+        with subprocess.Popen(["/bin/sh", "-c", cleanup, "cleanup", prefix, directory, profiles],
+                              start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as guard:
+            try:
+                yield directory
+            finally:
+                ignore_signals()
+                subprocess.run(["systemctl", "--user", "stop", f"{prefix}space*.slice", f"{prefix}work*.scope"],
+                               timeout=25, check=True)
+                with suppress(BrokenPipeError):
+                    guard.stdin.write(b"done\n")
+                    guard.stdin.close()
+
+
+def main():
+    if os.geteuid() == 0 or os.uname().machine != "aarch64":
+        sys.exit("Run as an unprivileged Linux ARM64 user.")
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    if runtime.stat().st_uid != os.getuid() or runtime.stat().st_mode & 0o077:
+        sys.exit("A private systemd user runtime directory is required.")
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, terminate)
+    os.umask(0o077)
+    with runtime_directory(runtime) as directory:
+        environment(directory)
+        space = runpy.run_path(str(ROOT / "bin/t3os-space"))
+
+        class SessionServer(space["Server"]):
+            daemon_threads = False
+
+            def __init__(self, *args):
+                self.clients = set()
+                self.lock = threading.Lock()
+                super().__init__(*args)
+
+            def process_request(self, request, address):
+                with self.lock:
+                    self.clients.add(request)
+                super().process_request(request, address)
+
+            def close_request(self, request):
+                with self.lock:
+                    self.clients.discard(request)
+                super().close_request(request)
+
+            def shutdown(self):
+                super().shutdown()
+                with self.lock:
+                    connections = self.clients.copy()
+                for conn in connections:
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+        server = SessionServer(space["SOCK"], space["Session"])
+        try:
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+            thread.start()
+            try:
+                if sys.argv[1:2] == ["--desktop"]:
+                    return desktop(space, sys.argv[2:])
+                return run_command(sys.argv[1:] or ["bash", "--norc", "-i"])
+            finally:
+                ignore_signals()
+                server.shutdown()
+        finally:
+            server.server_close()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, subprocess.SubprocessError) as error:
+        sys.exit(f"T3 OS command failed: {error}")

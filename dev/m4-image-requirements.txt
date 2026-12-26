@@ -1,0 +1,3 @@
+dissect.btrfs==1.10 --hash=sha256:22569fba43c1740aa998544998beee09b599ff95f45d4fe3e05a47fac689d938
+dissect.cstruct==4.7 --hash=sha256:0427621ce67baa3106df2dc63a320d0a7f5c2da88ba3faf2ef5886a1a6b458fd
+dissect.util==3.24 --hash=sha256:031f91d7523818a3aced4d17594996bcc39bc4d93ffacc0b15a7b718c9b437cb
