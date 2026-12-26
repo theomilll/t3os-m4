@@ -3,6 +3,7 @@ stick/.cache/
 site/.cloudflare/
 
 .local/
+/*-HANDOFF.md
 .DS_Store
 .env
 .env.*

@@ -1,0 +1,82 @@
+{
+  "codex": {
+    "version": "0.180.0",
+    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.180.0-linux-arm64.tgz",
+    "bytes": 165824016,
+    "unpacked_limit": 436339396,
+    "integrity": "sha512-8biBqj5XLrjfB1PKB5/WlZjKUGhQ8koRBVi5CIRwg97ZXlcd039vizJ3gOfr/3z/0sUaI+9Rx8GVEtS+fsQ5sA==",
+    "entry": "package/vendor/aarch64-unknown-linux-musl/bin/codex"
+  },
+  "claude": {
+    "version": "2.1.358",
+    "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.358.tgz",
+    "bytes": 170289348,
+    "unpacked_limit": 350677146,
+    "integrity": "sha512-Ygp6cwBQruDgABJMGuNqU9vzBke06TY2XnS6TWr+7LgQfiKSBwqrrTFmKCICdVQRZIw1+Z8OToxAMqvUq+caEg==",
+    "entry": "package/claude"
+  },
+  "t3": {
+    "version": "0.1.18",
+    "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.18/t3-0.1.18-linux-arm64.tar.gz",
+    "bytes": 181999740,
+    "unpacked_limit": 1073741824,
+    "integrity": "sha256:2ca70437fa3e5ab01db0c9f97a8d4a8e9cd5f774815522816536f1ba6ed09bb5",
+    "entry": "t3-linux-arm64/t3"
+  },
+  "bun": {
+    "version": "1.5.0",
+    "url": "https://registry.npmjs.org/@oven/bun-linux-aarch64/-/bun-linux-aarch64-1.5.0.tgz",
+    "bytes": 78587166,
+    "unpacked_limit": 142603618,
+    "integrity": "sha512-2wuCl4uzDRyEcce91YcO/znzgCJPHNQ4tWp8tA24hreFW0jVlOwochNZ4ikPQ7rLFuh13ZpnWj766m3JcrVYhQ==",
+    "entry": "package/bin/bun"
+  },
+  "pnpm": {
+    "version": "12.31.0",
+    "url": "https://github.com/pnpm/pnpm/releases/download/v12.31.0/pnpm-linux-arm64.tar.gz",
+    "bytes": 27217416,
+    "unpacked_limit": 134217728,
+    "integrity": "sha256:5bc2b54b4840527a9490445953c73c15613042f90a17a046aa80d01ea7677327",
+    "entry": "pnpm"
+  },
+  "uv": {
+    "version": "0.14.0",
+    "url": "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-aarch64-unknown-linux-gnu.tar.gz",
+    "bytes": 16372297,
+    "unpacked_limit": 100663296,
+    "integrity": "sha256:8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef",
+    "entry": "uv-aarch64-unknown-linux-gnu/uv"
+  },
+  "opencode": {
+    "version": "2.6.7",
+    "url": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.6.7.tgz",
+    "bytes": 126946683,
+    "unpacked_limit": 264752396,
+    "integrity": "sha512-AorHS/AjYMOe28JI/EWBVpNLf7eQSMpU8sGf8rK8SENixtiKGtYxPRGdwPvNUVtyf+5tuVgiwmmOiZdiS4K1Ug==",
+    "entry": "package/bin/opencode"
+  },
+  "ccusage": {
+    "version": "20.1.4",
+    "url": "https://registry.npmjs.org/@ccusage/ccusage-linux-arm64/-/ccusage-linux-arm64-20.1.4.tgz",
+    "bytes": 3655130,
+    "unpacked_limit": 6512136,
+    "integrity": "sha512-H73LRk5wTXZbwm7MSZUWEwX/0V4Monwp6I3yzNro6MPQm9rpe2HCFBKoSGg0yK9B6UM0KgQ55MPnqXzHz3aPUQ==",
+    "entry": "package/bin/ccusage"
+  },
+  "fnm": {
+    "version": "1.39.0",
+    "url": "https://github.com/Schniz/fnm/releases/download/v1.39.0/fnm-arm64.zip",
+    "bytes": 3685524,
+    "unpacked_limit": 16777216,
+    "integrity": "sha256:4eaff58b2c5bf30d0934027572dd0b5bbb60d2a1af309230b53662d4b1d45599",
+    "entry": "fnm"
+  },
+  "vp": {
+    "version": "1.12.0",
+    "url": "https://github.com/voidzero-dev/vite-plus/releases/download/v1.12.0/vp-aarch64-unknown-linux-gnu.tar.gz",
+    "bytes": 4784834,
+    "unpacked_limit": 16777216,
+    "integrity": "sha256:3c0cbc1ea8105ed47a0e06ce4d05113851a1775cf836286a0fb86f3c20947ff8",
+    "entry": "vp"
+  }
+}

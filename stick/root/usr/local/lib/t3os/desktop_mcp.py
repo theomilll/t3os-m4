@@ -31,8 +31,9 @@ import threading
 import time
 import uuid
 
-SHARED_DISPLAY = os.environ.get("T3OS_DISPLAY")
-SPACES = "/tmp/t3os-spaces"
+GUEST = os.environ.get("T3OS_GUEST_ROOT")
+SHARED_DISPLAY = None if GUEST else os.environ.get("T3OS_DISPLAY")
+SPACES = os.environ["T3OS_SPACES"] if GUEST else "/tmp/t3os-spaces"
 BUTTONS = {"left": "1", "middle": "2", "right": "3"}
 SCROLL = {"up": "4", "down": "5", "left": "6", "right": "7"}
 CHROME = ["google-chrome", "--force-dark-mode", "--ozone-platform=x11", "--password-store=basic",
@@ -131,10 +132,14 @@ def display() -> str:
         return SHARED_DISPLAY
     with lock:
         old = space.get("display")
-        if old and (not owned() or not answers(f"/tmp/.X11-unix/X{100 + space['n']}")):
-            # The daemon restarted, or the screen's X server died. Dropping the
-            # connection deletes what is left of it; make a new one.
+        if old and not owned():
             drop()
+        elif old and not answers(f"/tmp/.X11-unix/X{100 + space['n']}"):
+            try:
+                if GUEST:
+                    daemon({"op": "release"})
+            finally:
+                drop()
         if "display" not in space:
             with open(f"/proc/{os.getppid()}/comm") as f:
                 agent = f.read().strip()
@@ -162,9 +167,20 @@ def told(text: str = "ok") -> str:
     return "\n".join([text, *extra])
 
 
+def screen_env(d: str) -> dict:
+    env = {**os.environ, "DISPLAY": d}
+    if GUEST:
+        with lock:
+            if space.get("display") != d:
+                raise RuntimeError("Screen changed. Call screen_info again.")
+            env["XAUTHORITY"] = space["authority"]
+    return env
+
+
 def run(*args: str, timeout: float = 30) -> bytes:
     """Runs a command on this session's screen and returns its stdout."""
-    out = subprocess.run(args, env={**os.environ, "DISPLAY": display()}, capture_output=True, timeout=timeout)
+    d = display()
+    out = subprocess.run(args, env=screen_env(d), capture_output=True, timeout=timeout)
     if out.returncode != 0:
         raise RuntimeError(out.stderr.decode(errors="replace").strip() or f"{args[0]} failed")
     return out.stdout
@@ -187,7 +203,7 @@ def spawn(args: list[str]) -> str:
 
 
 def xprop(d: str, *args: str) -> str | None:
-    out = subprocess.run(["xprop", *args], env={**os.environ, "DISPLAY": d}, capture_output=True,
+    out = subprocess.run(["xprop", *args], env=screen_env(d), capture_output=True,
                          text=True, timeout=10)
     return out.stdout if out.returncode == 0 else None
 
@@ -197,7 +213,7 @@ def app_windows(d: str, first_only: bool = False) -> list[str] | None:
     without the tint2 top bar. None if the window manager is not up yet.
     Windows that close during the scan are skipped. first_only stops at the
     first app window."""
-    env = {**os.environ, "DISPLAY": d}
+    env = screen_env(d)
     out = xprop(d, "-root", "_NET_CLIENT_LIST")
     if out is None:
         raise RuntimeError(f"cannot read windows on {d}")
@@ -250,12 +266,16 @@ def screen_info() -> str:
     s = current()
     d, host = s["display"], os.uname().nodename
     try:
-        probe = subprocess.run(["xdpyinfo", "-display", d], capture_output=True, timeout=2)
+        probe = subprocess.run(["xdpyinfo", "-display", d], env=screen_env(d), capture_output=True, timeout=2)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"Private screen {d} did not answer X11 within 2 seconds.") from None
     if probe.returncode:
         raise RuntimeError(f"Cannot connect to private screen {d}.")
     shell = f'Run `echo "$DISPLAY"` in the next shell. If it differs, prefix GUI commands with DISPLAY={d}.'
+    if GUEST:
+        return told(f"Private guest screen {s['n']}, DISPLAY={d}. The shell hook sets DISPLAY and "
+                    "XAUTHORITY together. If either is missing, use launch. Use screenshot to view it. "
+                    "This screen has no network listener and closes with the session.")
     return told(f"Private screen: space {s['n']}, DISPLAY={d}. {shell} To watch: vnc://{host}:{s['port']} "
                 f"on the tailnet (without one, SSH tunnel to port {s['port']}), or t3os on the "
                 f"main screen. The screen stops when this session ends.")
@@ -338,8 +358,15 @@ def windows() -> str:
 
 @tool
 def open_url(url: str) -> str:
-    """Open a URL in a new Google Chrome window on this screen. Each screen
-    has its own new Chrome profile."""
+    """Open a URL in a new browser window on this screen. PC screens have
+    separate Chrome profiles. Guest screens use disposable Chrome or WebKit profiles."""
+    if GUEST:
+        from guest_browser import engine, web_url
+        if not web_url(url):
+            raise ValueError("The guest browser accepts only HTTP and HTTPS URLs")
+        browser = engine()
+        spawn(["/usr/bin/env", "T3OS_BROWSER=" + browser.lower(), f"{GUEST}/bin/t3os-browser", url])
+        return told(f"Opened a private {browser} window. Wait for it to load, then take a screenshot.")
     s = {} if SHARED_DISPLAY else current()
     profile = [f"--user-data-dir={os.path.expanduser('~')}/.cache/t3os/spaces/{s['n']}/chrome"] if s else []
     spawn([*CHROME, *profile, "--new-window", url])
@@ -349,10 +376,10 @@ def open_url(url: str) -> str:
 @tool
 def launch(command: str) -> str:
     """Start a GUI program on this screen. Examples: "xterm", an AppImage path,
-    "pnpm dev:desktop". It runs in a login shell in your working directory.
+    "pnpm dev:desktop". It runs in Bash in your working directory.
     This tool does not wait for it. On a private screen, output goes to the
     journal. The reply then names the unit."""
-    unit = spawn(["bash", "-lc", command])
+    unit = spawn(["bash", "-c" if GUEST else "-lc", command])
     return told(f"started. Read output with: journalctl --user -u {unit}" if unit else "started")
 
 

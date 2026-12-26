@@ -23,6 +23,7 @@ session's shell commands use its screen.
 
 import contextlib
 import ctypes
+import fcntl
 import glob
 import itertools
 import json
@@ -34,17 +35,19 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from html import escape
 
-DIR = "/tmp/t3os-spaces"
+GUEST = os.environ.get("T3OS_GUEST_ROOT")
+DIR = os.environ["T3OS_SPACES"] if GUEST else "/tmp/t3os-spaces"
 SOCK = f"{DIR}/ctl.sock"
 BY_KEY = f"{DIR}/by-key"
 AGENTS = {"claude", "codex"}  # never stopped by a sweep
 MAIN_PORT = 5999  # the main screen, :99
 HOME = os.path.expanduser("~")
-MAX = 40
+MAX = 2 if GUEST else 40
 
 
 def display(n: int) -> str:
@@ -52,16 +55,35 @@ def display(n: int) -> str:
 
 
 def port(n: int) -> int:
-    return 5910 + n
+    return 0 if GUEST else 5910 + n
+
+
+def slice_name(n: int) -> str:
+    return f"{os.path.basename(DIR)}space{n}.slice" if GUEST else f"t3os-space-{n}.slice"
 
 
 def in_space(n: int, *argv: str, cwd: str | None = None, unit: str | None = None) -> None:
     """Starts argv on space n's display, inside its slice."""
     # By default systemd replaces ${VAR} in argv before the program sees it.
+    options = []
+    if GUEST:
+        options = ["-E", f"XAUTHORITY={SPACES.auth_paths[n]}", "-E", "GDK_BACKEND=x11", "-p", "TimeoutStopSec=4s", "-p", "LimitNOFILE=65536"]
+        server = f"{slice_name(n)[:-6]}x.service"
+        if argv[0] == "Xvfb" and unit is None:
+            unit = server
+        else:
+            options.extend(["-p", f"After={server}", "-p", f"BindsTo={server}"])
+        for name in ("PATH", "NODE_PATH", "T3OS_BROWSER", "T3OS_BROWSER_DIR", "T3OS_SPACES", "T3OS_GUEST_ROOT",
+                     "XDG_DATA_DIRS", "FONTCONFIG_FILE",
+                     "CODEX_HOME", "CLAUDE_CONFIG_DIR", "T3CODE_HOME", "T3CODE_HOST", "T3CODE_NO_BROWSER",
+                     "BASH_ENV", "PYTHONDONTWRITEBYTECODE",
+                     "VP_HOME", "VP_SELF_SETUP_NO_MODIFY_PATH", "VP_ENV_FORBIDDEN",
+                     "LP_NUM_THREADS", "MAGICK_THREAD_LIMIT", "GOMAXPROCS", "MAKEFLAGS", "CARGO_BUILD_JOBS"):
+            options.extend(["-E", name])
     subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no",
-                    f"--slice=t3os-space-{n}.slice", "-E", f"DISPLAY={display(n)}",
+                    f"--slice={slice_name(n)}", "-E", f"DISPLAY={display(n)}", *options,
                     *([f"--working-directory={cwd}"] if cwd else []), *([f"--unit={unit}"] if unit else []),
-                    "--", *argv], check=True)
+                    "--", *argv], check=True, **({"timeout": 20} if GUEST else {}))
 
 
 def des(key: bytes, data: bytes, encrypt: bool) -> bytes:
@@ -134,7 +156,7 @@ def keep_awake(vnc_port: int, forever: bool = False) -> None:
 
 def stat(pid: int) -> tuple[int, str]:
     """pid's parent and start time."""
-    with open(f"/proc/{pid}/stat") as f:
+    with open(f"/proc/{pid}/stat", errors="replace") as f:
         fields = f.read().rsplit(")", 1)[1].split()
     return int(fields[1]), fields[19]
 
@@ -160,13 +182,17 @@ def on_display(n: int, key: str = "") -> dict[int, str]:
             continue
     found = {}
     for pid, env in envs.items():
-        if want.isdisjoint(env):
+        if want.isdisjoint(env) or (GUEST and f"XAUTHORITY={SPACES.auth_paths[n]}".encode() not in env):
             continue
         try:
             # The space's own X server, window manager, and `launch` apps stop with its slice.
             with open(f"/proc/{pid}/cgroup") as f:
-                if f"/t3os-space-{n}.slice/" in f.read():
+                if f"/{slice_name(n)}/" in f.read():
                     continue
+            if GUEST:
+                with open(f"/proc/{pid}/comm", errors="replace") as f:
+                    if f.read().strip() in AGENTS | {"tmux: server", "timeout"}:
+                        continue
             parent, found[pid] = stat(pid)
             while mark and not mark.isdisjoint(envs.get(parent, ())):
                 with open(f"/proc/{parent}/comm") as f:
@@ -187,7 +213,7 @@ def signal_if_same(pid: int, started: str, sig: int) -> None:
     except OSError:
         return
     try:
-        with open(f"/proc/{pid}/stat") as f:
+        with open(f"/proc/{pid}/stat", errors="replace") as f:
             if f.read().rsplit(")", 1)[1].split()[19] == started:
                 signal.pidfd_send_signal(fd, sig)
     except OSError:
@@ -226,23 +252,85 @@ class Spaces:
         self.live: dict[int, str] = {}  # n -> label
         self.keys: dict[int, str] = {}  # n -> agent session key
         self.lock = threading.Lock()
+        self.reserved = {}
+        self.xfiles = {}
+        self.auth_paths = {}
+
+    def available(self, n: int) -> bool:
+        if n in self.live or os.path.exists(f"/tmp/.X11-unix/X{100 + n}"):
+            return False
+        if not GUEST:
+            return True
+        if os.path.exists(f"/tmp/.X{100 + n}-lock"):
+            return False
+        reservation = open(f"{os.environ['XDG_RUNTIME_DIR']}/t3os-display-{n}.lock", "a")
+        try:
+            fcntl.flock(reservation, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            reservation.close()
+            return False
+        self.reserved[n] = reservation
+        return True
 
     def create(self, label: str, key: str = "") -> int:
         with self.lock:
-            n = next((n for n in range(1, MAX + 1) if n not in self.live
-                      and not os.path.exists(f"/tmp/.X11-unix/X{100 + n}")), None)
+            n = next((n for n in range(1, MAX + 1) if self.available(n)), None)
             if n is None:
                 raise RuntimeError(f"all {MAX} spaces are in use")
             self.live[n] = label
         try:
             self.start(n, key)
-        except Exception:
+        except BaseException:
             self.destroy(n)  # stops what did start, and frees the number
             raise
         return n
 
     def start(self, n: int, key: str) -> None:
         """Starts the X server and the desktop of screen n, and shares it."""
+        if GUEST:
+            self.start_local(n)
+        else:
+            self.start_shared(n)
+        if re.fullmatch(r"[A-Za-z0-9-]{1,64}", key):
+            with self.lock:
+                self.keys[n] = key
+                os.makedirs(BY_KEY, mode=0o700, exist_ok=True)
+                with open(f"{BY_KEY}/.{key}", "w") as f:
+                    f.write(display(n) + "\n")
+                os.replace(f"{BY_KEY}/.{key}", f"{BY_KEY}/{key}")
+
+    def start_local(self, n: int) -> None:
+        subprocess.run(["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                        "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))",
+                        slice_name(n), "fail", "4", "MemoryMax", "t", str(1536 * 2**20),
+                        "MemorySwapMax", "t", "0", "CPUQuotaPerSecUSec", "t", "2000000",
+                        "CollectMode", "s", "inactive-or-failed", "0"],
+                       stdout=subprocess.DEVNULL, check=True, timeout=10)
+        with tempfile.NamedTemporaryFile(dir=DIR, delete=False) as cookie:
+            auth = self.auth_paths[n] = cookie.name
+        with open(f"{DIR}/auth-{n}", "x") as record:
+            print(auth, file=record)
+        subprocess.run(["xauth", "-f", auth, "-q"], check=True,
+                       input=f"add {display(n)} . {os.urandom(16).hex()}\n", text=True)
+        in_space(n, "Xvfb", display(n), "-screen", "0", "1440x900x24", "-nolisten", "tcp",
+                 "-noreset", "-auth", auth)
+        for _ in range(100):
+            if os.path.exists(f"/tmp/.X11-unix/X{100 + n}") and subprocess.run(
+                    ["xdpyinfo", "-display", display(n)], env={**os.environ, "XAUTHORITY": auth},
+                    capture_output=True, timeout=2).returncode == 0:
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("guest X server did not become ready")
+        lock = f"/tmp/.X{100 + n}-lock"
+        paths = (lock, f"/tmp/.X11-unix/X{100 + n}")
+        with open(lock) as file:
+            pid = int(file.read())
+        self.xfiles[n] = pid, {path: os.lstat(path) for path in paths}
+        in_space(n, "openbox", "--config-file", f"{GUEST}/etc/xdg/t3os/openbox-rc.xml")
+        in_space(n, f"{GUEST}/lib/t3os/panel", "agent")
+
+    def start_shared(self, n: int) -> None:
         gpu = sorted(glob.glob("/dev/dri/renderD*"))[:1]
         in_space(n, "Xvnc", display(n), "-geometry", "1440x900", "-depth", "24", "-localhost",
                  "-rfbport", str(port(n)), "-SecurityTypes", "VncAuth",
@@ -258,19 +346,19 @@ class Spaces:
         in_space(n, "/usr/local/lib/t3os/panel", "agent")
         subprocess.run(["tailscale", "serve", "--bg", "--tcp", str(port(n)), f"tcp://localhost:{port(n)}"],
                        capture_output=True)
-        if re.fullmatch(r"[A-Za-z0-9-]{1,64}", key):
-            self.keys[n] = key
-            os.makedirs(BY_KEY, mode=0o700, exist_ok=True)
-            with open(f"{BY_KEY}/.{key}", "w") as f:
-                f.write(display(n) + "\n")
-            os.replace(f"{BY_KEY}/.{key}", f"{BY_KEY}/{key}")
 
     def destroy(self, n: int) -> None:
         # New shell commands of the session stop using the screen. A newer screen
         # of the same session keeps the file.
-        key = self.keys.pop(n, "")
-        if key and key not in self.keys.values() and os.path.exists(f"{BY_KEY}/{key}"):
-            os.remove(f"{BY_KEY}/{key}")
+        with self.lock:
+            key = self.keys.pop(n, "")
+            if key:
+                with contextlib.suppress(FileNotFoundError), open(f"{BY_KEY}/{key}") as f:
+                    if f.read() == display(n) + "\n":
+                        os.remove(f.name)
+        if GUEST:
+            self.stop_local(n)
+            return
         # Before the X server and before n is free, so a new space never gets them.
         sweep(n, key)
         subprocess.run(["systemctl", "--user", "stop", f"t3os-space-{n}.slice"], capture_output=True)
@@ -280,6 +368,29 @@ class Spaces:
             os.remove(f"/tmp/.X11-unix/X{100 + n}")
         with self.lock:
             self.live.pop(n, None)
+
+    def stop_local(self, n: int) -> None:
+        try:
+            if n in self.auth_paths:
+                sweep(n)
+            subprocess.run(["systemctl", "--user", "stop", slice_name(n)], capture_output=True, timeout=20)
+            pid, files = self.xfiles.pop(n, (None, {}))
+            if pid and not os.path.exists(f"/proc/{pid}"):
+                for path, original in files.items():
+                    with contextlib.suppress(FileNotFoundError):
+                        if original.st_uid == os.getuid() and os.path.samestat(original, os.lstat(path)):
+                            os.unlink(path)
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(f"{DIR}/auth-{n}")
+            auth = self.auth_paths.pop(n, None)
+            if auth:
+                shutil.rmtree(os.path.join(os.environ["T3OS_BROWSER_DIR"], os.path.basename(auth)), ignore_errors=True)
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(auth)
+        finally:
+            with self.lock:
+                self.live.pop(n, None)
+                self.reserved.pop(n).close()
 
 
 SPACES = Spaces()
@@ -297,8 +408,14 @@ class Session(socketserver.StreamRequestHandler):
                     if req["op"] == "create" and n is None:
                         n = SPACES.create(req.get("label", "agent"), req.get("key", ""))
                         reply = {"n": n, "display": display(n), "port": port(n)}
+                        if GUEST:
+                            reply["authority"] = SPACES.auth_paths[n]
                     elif req["op"] == "run" and n is not None:
                         in_space(n, *req["argv"], cwd=req.get("cwd"), unit=req.get("unit"))
+                        reply = {"ok": True}
+                    elif GUEST and req["op"] == "release" and n is not None:
+                        old, n = n, None
+                        SPACES.destroy(old)
                         reply = {"ok": True}
                     elif req["op"] == "list":
                         reply = {"spaces": {str(k): v for k, v in sorted(SPACES.live.items())}}
@@ -354,11 +471,13 @@ def live() -> dict[str, str]:
 
 def main() -> None:
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if GUEST and cmd in ("daemon", "view"):
+        sys.exit("Guest screens are private to this command. Use the desktop MCP screenshot tool.")
     if cmd == "daemon":
         daemon()
     elif cmd == "list":
         for n, label in live().items():
-            print(f"{n}\t{display(int(n))}\t{port(int(n))}\t{label}")
+            print(f"{n}\t{display(int(n))}\t{port(int(n)) or 'local'}\t{label}")
     elif cmd == "view":
         n = int(sys.argv[2])
         os.execvp("xtigervncviewer", ["xtigervncviewer", "-FullScreen", "-ViewOnly",
@@ -368,6 +487,10 @@ def main() -> None:
         def item(label: str, command: str) -> str:
             return (f'<item label="{escape(label)}"><action name="Execute">'
                     f"<command>{command}</command></action></item>")
+        if GUEST:
+            print("<openbox_pipe_menu>", item("Browser", "t3os-browser"), item("Terminal", "xterm"),
+                  "</openbox_pipe_menu>", sep="\n")
+            return
         try:
             screens = [item(f"{n}  {label}", f"t3os-space view {n}") for n, label in live().items()]
         except OSError:  # the daemon is not running. The rest of the menu still works.
@@ -378,7 +501,9 @@ def main() -> None:
               "</openbox_pipe_menu>", sep="\n")
     elif cmd == "hold":
         with connect() as conn:
-            print(request(conn, {"op": "create", "label": "manual test"}))
+            reply = request(conn, {"op": "create", "label": "manual test"})
+            reply.pop("authority", None)
+            print(reply)
             input("Holding the space. Press Enter or Ctrl+C to destroy it. ")
     else:
         print(__doc__.split("\n\n")[-1], file=sys.stderr)

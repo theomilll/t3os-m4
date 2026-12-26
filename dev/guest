@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+import argparse
+import base64
+import fcntl
+from functools import lru_cache
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from contextlib import ExitStack
+from datetime import datetime, timezone
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+os.chdir(root)
+common = Path(subprocess.check_output(["git", "rev-parse", "--git-common-dir"], text=True).strip()).resolve()
+state = common.parent / ".local"
+home = state / "lima"
+vm = home / "t3os"
+lock = state / "heavy.lock"
+lease = state / "sessions.lock"
+last = state / "last-test"
+verified = state / "last-verify"
+tool = state / "tools/bin/limactl"
+env = dict(HOME=str(state), USER=os.environ["USER"], PATH="/usr/bin:/bin:/usr/sbin:/sbin", LIMA_HOME=str(home))
+term = os.environ.get("TERM", "")
+if sys.stdin.isatty():
+    env["TERM"] = term if re.fullmatch("[a-zA-Z0-9._+-]{1,64}", term) and term != "dumb" else "xterm-256color"
+manifest = root / "dev/ubuntu-arm64.yaml"
+base = "/home/tester/.local/share/t3os-guest"
+workspace_cli = f"{base}/current/bin/t3os-workspace"
+packages = {
+    "base": "git python3 jq:arm64 file binutils shellcheck",
+    "screens": "tigervnc-standalone-server openbox python3-xlib python3-pil x11-utils xdotool imagemagick",
+    "desktop": ("gir1.2-webkit-6.0 gir1.2-gtk-4.0 python3-gi xterm x11-xserver-utils xauth xvfb feh tint2 "
+                "fonts-dejavu-core fonts-dejavu-mono fonts-liberation2 fonts-noto-color-emoji dbus-x11 "
+                "fonts-noto-core fonts-noto-mono mesa-utils vulkan-tools mesa-vulkan-drivers "
+                "at-spi2-core python3-pyatspi"),
+    "development": ("xdg-utils build-essential pkg-config python3-venv python3-pip python-is-python3 unzip sqlite3 "
+                    "nodejs npm libsecret-1-dev bc bsdextrautils bind9-dnsutils time rsync zstd"),
+    "media": "ffmpeg golang-go cargo rustc cloc yt-dlp",
+}
+
+
+def lima(*args, timeout=15, **kwargs):
+    if "input" not in kwargs:
+        kwargs.setdefault("stdin", subprocess.DEVNULL)
+    return subprocess.run([tool, "--tty=false", "--log-level=error", *args],
+                          env=env, check=True, timeout=timeout, **kwargs)
+
+
+def status():
+    if not (vm / "lima.yaml").is_file() or not tool.is_file():
+        return "absent"
+    return lima("list", "--format", "{{.Status}}", "t3os", capture_output=True, text=True).stdout.strip()
+
+
+def shell(script, **kwargs):
+    return lima("shell", "--workdir", "/tmp", "t3os", "bash", "-ec", script, **kwargs)
+
+
+def host_free(quiet=False):
+    free = shutil.disk_usage(common).free
+    if not quiet:
+        print(f"Host {free / 1e9:.2f} GB free", flush=True)
+    return free
+
+
+def held(path):
+    if path.exists():
+        with path.open() as file:
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    return False
+
+
+def health():
+    host_free()
+    busy = held(lock)
+    print("Heavy job:", "active" if busy else "idle")
+    if not busy and held(lease):
+        print("Guest session active")
+    for name, path in (("smoke", last), ("verification", verified)):
+        result = path.read_text().strip() if path.exists() else ""
+        valid = re.fullmatch(r"[0-9T:.+-]+ [0-9a-f]{40} (passed|failed)", result)
+        print(f"Last {name}:", result if valid else "none")
+    current = status()
+    print("Guest:", current, flush=True)
+    if current == "Running":
+        try:
+            probe()
+        except subprocess.SubprocessError:
+            print("Persistent workspaces: unknown")
+            sys.exit("Guest health check failed. Check guest access, isolation and disk space.")
+        print("Persistent workspaces:", workspace_status())
+
+
+def workspace_status():
+    try:
+        result = shell(f"""
+            if [[ -x {workspace_cli} ]]; then
+                if {workspace_cli} busy; then echo active; else test $? = 1; fi
+            elif [[ -e {base}/state/workspaces.sock ]]; then
+                exit 2
+            fi
+        """, capture_output=True)
+    except subprocess.SubprocessError:
+        return "unknown"
+    return "active" if result.stdout.strip() == b"active" else "idle"
+
+
+def maintenance_guard(recover):
+    active = workspace_status()
+    if active == "active":
+        sys.exit("A workspace is running. Use dev/guest workspace list, then close it before maintenance.")
+    if active == "unknown" and not recover:
+        sys.exit("Cannot verify workspace state. Check running jobs before using stop --recover or sync --recover.")
+
+
+@lru_cache(maxsize=1)
+def source_archive(commit):
+    subprocess.run(["tests/private-check.sh", commit], check=True, stdout=subprocess.DEVNULL)
+    with subprocess.Popen(["git", "archive", "--format=tar", commit], stdout=subprocess.PIPE) as archive:
+        data = archive.stdout.read(64 * 1024**2 + 1)
+        if len(data) > 64 * 1024**2:
+            archive.terminate()
+            sys.exit("Committed source exceeds 64 MiB.")
+        if archive.wait():
+            sys.exit("Could not export committed source.")
+    return data
+
+
+def workspace(command):
+    action = command[0]
+    options = {}
+    if action == "import":
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        print(f"Importing tracked commit {commit}", flush=True)
+        options["input"] = source_archive(commit)
+    if action == "attach":
+        options["stdin"] = None
+    try:
+        lima("shell", "--workdir", "/tmp", "t3os", workspace_cli, *command,
+             timeout=None if action == "attach" else 55, **options)
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+
+
+def probe(quiet=False):
+    shell("""
+        test "$(uname -sm)" = "Linux aarch64"
+        test "$(dpkg --print-architecture)" = arm64
+        . /etc/os-release
+        test "$ID:$VERSION_ID" = ubuntu:26.04
+        test "$(id -un)" = tester
+        test -z "${SSH_AUTH_SOCK-}"
+        test ! -S /var/run/docker.sock
+        if findmnt -rn -t virtiofs,9p,fuse.sshfs,nfs,nfs4,cifs >/dev/null; then exit 1; fi
+        free=$(df -B1 --output=avail / | tail -1)
+        echo "Ubuntu $VERSION_ID aarch64/arm64, $(getconf PAGESIZE) byte pages, $free bytes free"
+        test "$free" -ge 4294967296
+        if [ -f "$HOME/.local/share/t3os-guest/current/COMMIT" ]; then
+            sed -nE '1s/^([0-9a-f]{40})$/Installed: \\1/p' "$HOME/.local/share/t3os-guest/current/COMMIT"
+        fi
+    """, stdout=subprocess.DEVNULL if quiet else None)
+
+
+def watch_limits():
+    shell("""
+        test -x "$HOME/.local/share/t3os-guest/current/bin/t3os-guest" || exit 0
+        systemd-detect-virt --vm --quiet
+        for setting in fs.inotify.max_user_watches=524288 fs.inotify.max_user_instances=1024; do
+            if (( $(sysctl -n "${setting%=*}") < ${setting#*=} )); then
+                sudo -n sysctl -q -w "$setting"
+            fi
+        done
+    """)
+
+
+def prepare(*profiles):
+    shell("""
+        test "$(df -B1 --output=avail / | tail -1)" -ge 7516192768
+        sudo -n timeout 180 apt-get update -qq -o APT::Update::Error-Mode=any
+    """, timeout=210)
+    for profile in profiles:
+        install = f"apt-get --no-upgrade --no-remove --no-install-recommends install {packages[profile]}"
+        shell(f"""
+            set -o pipefail
+            {install} -s | awk '/upgraded,/ {{print}} /^Remv|^Inst (linux-(image|headers|modules|generic|virtual|firmware)|systemd|sudo |openssh|netplan|network|snapd|avahi-daemon|grub|initramfs)/ {{print; stop=1}} END {{exit stop}}'
+        """, timeout=60)
+        probe()
+        if host_free() <= 23_000_000_000:
+            sys.exit("Host storage limit. Pause work.")
+        shell(f"""
+            test "$(df -B1 --output=avail / | tail -1)" -ge 6442450944
+            sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l timeout 480 {install} -y -qq
+        """, timeout=500)
+
+
+def execute(command):
+    shell(f'test -x {base}/current/bin/t3os-guest || {{ echo "Run dev/guest setup first" >&2; exit 1; }}')
+    try:
+        lima("shell", "--workdir", f"{base}/work", "t3os", f"{base}/current/bin/t3os-guest", *command, timeout=None, stdin=None)
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+
+
+def screen(command, **options):
+    if command and command[0] in ("watch", "capture") and sys.stdout.isatty() and "stdout" not in options:
+        sys.exit("Pipe the screen to a viewer or a file.")
+    if command and command[0] == "text":
+        options["stdin"] = None
+    try:
+        return lima("shell", "--workdir", "/tmp", "t3os", f"{base}/current/bin/t3os-screen", *command,
+                    timeout=3620 if command and command[0] == "watch" else 25, **options)
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+
+
+def capture(number):
+    result = screen(["capture", number], stdout=subprocess.PIPE)
+    if not result.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
+        sys.exit("Guest did not return a PNG")
+    with tempfile.NamedTemporaryFile(dir=state, prefix=f"screen-{number}-", suffix=".png", delete=False) as file:
+        file.write(result.stdout)
+        print(file.name)
+
+
+def with_source(commit, script, timeout, **kwargs):
+    archive = source_archive(commit)
+    return shell("""
+        work=$(mktemp -d)
+        trap 'rm -rf "$work"' EXIT
+        mkdir "$work/src"
+        cd "$work/src"
+        tar -xf -
+    """ + script, input=archive, timeout=timeout, **kwargs)
+
+
+def sessions(commit, action):
+    command = f"{base}/current/bin/t3os-guest python3 -B tests/test_guest_desktop.py"
+    if action == "sessions":
+        command = "python3 -B tests/test_arm64_sessions.py"
+    if action == "webkit-test":
+        command = f"env T3OS_BROWSER=webkit {command}"
+    result = with_source(commit, f"""
+        export T3OS_SESSION_CAPTURES="$work/screens"
+        timeout 90 {command} -v >&2
+        for label in alpha bravo; do
+            base64 -w0 "$work/screens/$label.png"
+            echo
+        done
+    """, 110, stdout=subprocess.PIPE)
+    alpha, bravo = result.stdout.splitlines()
+    output = Path(tempfile.mkdtemp(prefix="screens-", dir=state))
+    for name, data in (("alpha", alpha), ("bravo", bravo)):
+        (output / f"{name}.png").write_bytes(base64.b64decode(data, validate=True))
+    print("Screenshots:", output)
+
+
+def install_runtimes(commit):
+    pins = json.loads(subprocess.check_output(["git", "show", f"{commit}:dev/guest-artifacts.json"]))
+    for name in pins:
+        if not name.isalnum():
+            sys.exit("Invalid guest runtime name")
+        if host_free() <= 23_000_000_000:
+            sys.exit("Host storage limit. Pause downloads.")
+        probe()
+        with_source(commit, f"timeout 200 python3 dev/guest_artifacts.py install arm64 {name}", 220)
+
+
+def run_project(action, revision="HEAD"):
+    commit = subprocess.check_output(["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
+                                     text=True).strip()
+    print(action, commit, flush=True)
+    if action == "verify":
+        result = "failed"
+        try:
+            steps = ["smoke", "verify-tools", "stack-test", "desktop-test"]
+            enabled = shell(f"if [[ -f /opt/google/chrome/.t3os-sha256 || -L {base}/node_modules ]]; then echo chrome; fi",
+                            capture_output=True)
+            if enabled.stdout.strip() == b"chrome":
+                steps.insert(2, "chrome-test")
+                steps.append("webkit-test")
+            for step in steps:
+                if host_free(quiet=True) <= 23_000_000_000:
+                    sys.exit("Host storage limit. Pause tests.")
+                probe(quiet=True)
+                run_project(step, commit)
+            result = "passed"
+        finally:
+            if host_free(quiet=True) > 20_000_000_000:
+                verified.write_text(f"{datetime.now(timezone.utc).isoformat()} {commit} {result}\n")
+        return
+    if action == "chrome":
+        shell("command -v xdg-open >/dev/null || { echo 'Run dev/guest setup first' >&2; exit 1; }")
+        return with_source(commit, "timeout 420 dev/install_chrome.sh", 440)
+    if action == "setup":
+        prepare(*packages)
+        with_source(commit, "timeout 270 python3 dev/ubuntu_tools.py install arm64", 300)
+    if action in ("setup", "runtimes"):
+        install_runtimes(commit)
+        if action == "runtimes":
+            return
+    if action in ("sync", "setup"):
+        setup = "--setup" if action == "setup" else ""
+        with_source(commit, f"python3 dev/install_guest.py {commit} {setup}", 350)
+        return watch_limits()
+    if action in ("desktop-test", "stack-test", "tour", "chrome-test", "webkit-test"):
+        shell(f'test "$(cat {base}/current/COMMIT)" = {commit} || {{ echo "Run dev/guest sync first" >&2; exit 1; }}')
+    if action == "tour":
+        result = with_source(commit, f"timeout 100 {base}/current/bin/t3os-guest python3 -B tests/record_guest.py",
+                             120, stdout=subprocess.PIPE)
+        if result.stdout[4:8] != b"ftyp":
+            sys.exit("Guest recording did not return an MP4")
+        with tempfile.NamedTemporaryFile(dir=state, prefix="guest-tour-", suffix=".mp4", delete=False) as movie:
+            movie.write(result.stdout)
+            print(movie.name)
+        return
+    if action == "chrome-test":
+        return with_source(commit, f"""
+            runner={base}/current/bin/t3os-guest
+            timeout 15 dev/install_chrome.sh --verify
+            timeout 60 "$runner" playwright test tests/guest-chrome.spec.cjs --workers=1 --reporter=list
+            timeout 60 "$runner" --desktop playwright test tests/guest-chrome.spec.cjs --headed --workers=1 --reporter=list
+        """, 145)
+    if action == "stack-test":
+        return with_source(commit, f"""
+            timeout 120 python3 dev/guest_artifacts.py verify arm64
+            T3OS_LIVE_TEST=1 timeout 180 {base}/current/bin/t3os-guest python3 -B tests/test_guest_stack.py -v
+        """, 330)
+    if action in ("sessions", "desktop-test", "webkit-test"):
+        return sessions(commit, action)
+    if action == "tools":
+        return with_source(commit, "timeout 270 python3 dev/ubuntu_tools.py install arm64", 300)
+    if action == "verify-tools":
+        return with_source(commit, "timeout 60 python3 dev/ubuntu_tools.py verify arm64", 90)
+    result = "failed"
+    try:
+        with_source(commit, "timeout 60 tests/guest-smoke.sh arm64", 90)
+        result = "passed"
+    finally:
+        if host_free(quiet=True) > 20_000_000_000:
+            last.write_text(f"{datetime.now(timezone.utc).isoformat()} {commit} {result}\n")
+
+
+def claim(stack, path, shared=False):
+    file = stack.enter_context(path.open("a"))
+    try:
+        fcntl.flock(file, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("A guest session or project job is active. Close the session or wait for the job.")
+    return file
+
+
+def main():
+    actions = {
+        "health": "Show disk, lock, installed revision and last smoke result",
+        "start": "Start the existing guest without installing anything",
+        "stop": "Gracefully stop an idle guest",
+        "create": "Create the single project VM in a fresh checkout",
+        "setup": "Provision the guest from the reviewed commit and package pins",
+        "chrome": "Install the optional pinned Google Chrome and Playwright packages",
+        "chrome-test": "Check Chrome sandboxing, trusted input and browser storage isolation",
+        "webkit-test": "Verify the WebKit desktop fallback even with Chrome installed",
+        "sync": "Activate committed guest files without downloads (optional previous commit)",
+        "run": "Run a command with its arguments in the guest workspace",
+        "source": "Run a command in a disposable archive of committed HEAD",
+        "shell": "Open an interactive guest shell",
+        "workspace": "import, start, attach, close NAME or list persistent sessions",
+        "mcp": "Serve a private guest desktop over stdio",
+        "desktop": "Run an interactive shell or one command on a private screen",
+        "capture": "Save a PNG of active screen 101 or 102 under .local",
+        "screen": "list, watch, or send a key, click or text to a live screen ID",
+        "verify": "Run all installed guest checks on HEAD, with optional --stop",
+        "smoke": "Run portable checks on committed HEAD",
+        "stack-test": "Test the installed runtimes, doctor, Codex and local T3 server",
+        "desktop-test": "Drive two installed browsers and check isolation and teardown",
+        "tour": "Record two dummy desktop sessions to a local MP4",
+        "prepare": "Install minimal smoke dependencies",
+        "prepare-sessions": "Install optional TigerVNC test dependencies",
+        "sessions": "Run the isolated TigerVNC fixture on committed HEAD",
+        "tools": "Install the locked Ubuntu CLI packages",
+        "verify-tools": "Verify the installed Ubuntu CLI packages",
+        "runtimes": "Stage pinned native runtimes without switching releases",
+        "lock": "Run a host command under the shared project job lock",
+    }
+    usage = "\n".join(f"  {name:<18}{description}" for name, description in actions.items())
+    parser = argparse.ArgumentParser(epilog=usage, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("action", choices=actions, metavar="action")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.action == "health":
+        return health()
+    recover = args.action in ("stop", "sync") and args.command == ["--recover"]
+    if recover:
+        args.command.clear()
+    pause = args.action == "verify" and args.command == ["--stop"]
+    if pause:
+        args.command.clear()
+    if args.action == "sync" and (len(args.command) > 1 or (args.command and not re.fullmatch("[a-f0-9]{7,40}", args.command[0]))):
+        parser.error("sync takes one optional commit hash")
+    if args.action == "capture" and args.command not in (["101"], ["102"]):
+        parser.error("capture requires 101 or 102")
+    if args.action == "workspace":
+        if not args.command or args.command[0] not in ("import", "start", "list", "attach", "close"):
+            parser.error("workspace requires import, start, attach, close or list")
+        if args.command[0] == "list":
+            if len(args.command) != 1:
+                parser.error("workspace list takes no arguments")
+        elif len(args.command) < 2 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.command[1]):
+            parser.error("workspace requires a valid name")
+        elif args.command[0] != "start" and len(args.command) != 2:
+            parser.error("unexpected workspace arguments")
+    if args.command and args.action not in ("run", "lock", "sync", "desktop", "capture", "source", "workspace", "screen"):
+        parser.error("unexpected command arguments")
+    if args.action in ("run", "source") and not args.command:
+        parser.error(f"{args.action} requires a guest command")
+    interactive = args.action in ("run", "shell", "mcp", "desktop", "capture", "workspace", "screen")
+    free = host_free(interactive)
+    if args.action != "stop" and free <= 23_000_000_000:
+        sys.exit("Host storage limit. Pause work.")
+    if args.action == "create" and free < 25_000_000_000 + 22 * 2**30:
+        sys.exit("Insufficient space for a 22 GiB guest with 5 GB overhead.")
+    if not state.is_dir():
+        sys.exit("Project state missing. See docs/guest-setup.md.")
+    with ExitStack() as stack:
+        shared = interactive and status() == "Running"
+        access = claim(stack, lease, shared)
+        if args.action not in ("shell", "mcp", "desktop", "capture", "workspace", "screen"):
+            job = claim(stack, lock)
+        if not interactive and args.action not in ("start", "create") and status() == "Running":
+            maintenance_guard(recover)
+        if args.action == "lock":
+            if not args.command:
+                parser.error("lock requires a command")
+            os.set_inheritable(access.fileno(), True)
+            os.set_inheritable(job.fileno(), True)
+            os.execvp(args.command[0], args.command)
+        if args.action == "create":
+            if vm.exists():
+                sys.exit("Guest directory already exists. Use start.")
+            lima("validate", manifest)
+            lima("create", "--name=t3os", manifest, timeout=600)
+            return
+        current = status()
+        if args.action == "stop":
+            if current == "Running":
+                lima("stop", "t3os", timeout=180)
+            if status() != "Stopped":
+                sys.exit("Guest is not stopped.")
+            return
+        if current not in ("Stopped", "Running") or not (vm / "disk").is_file():
+            sys.exit("Existing guest unavailable. No VM created.")
+        if (vm / "lima.yaml").read_bytes() != manifest.read_bytes():
+            sys.exit("Guest settings changed. Check isolation before starting.")
+        if current == "Stopped":
+            if args.action == "workspace" and args.command[0] in ("list", "attach", "close"):
+                if args.command[0] == "list":
+                    return
+                sys.exit("Guest is stopped. No active workspace.")
+            if args.action in ("screen", "capture"):
+                sys.exit("Guest is stopped. No active screen.")
+            if shared:
+                sys.exit("Guest stopped during startup. Try again.")
+            lima("start", "--timeout=180s", "t3os", timeout=210)
+        probe(interactive)
+        if current == "Stopped":
+            watch_limits()
+        if interactive and not shared:
+            fcntl.flock(access, fcntl.LOCK_SH)
+        if args.action == "workspace":
+            return workspace(args.command)
+        if args.action == "source":
+            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            print(f"Guest source {commit} (temporary)", flush=True)
+            try:
+                with_source(commit, f"timeout 300 {base}/current/bin/t3os-guest {shlex.join(args.command)}", 330)
+            except subprocess.CalledProcessError as error:
+                sys.exit(error.returncode)
+            return
+        if args.action == "desktop":
+            return execute(["--desktop", *args.command])
+        if args.action == "screen":
+            return screen(args.command)
+        if args.action == "capture":
+            return capture(args.command[0])
+        if args.action == "mcp":
+            return execute(["/usr/bin/python3", f"{base}/current/lib/t3os/desktop_mcp.py"])
+        if interactive:
+            return execute(args.command)
+        try:
+            if args.action != "start":
+                if args.action in ("prepare", "prepare-sessions"):
+                    prepare("screens" if args.action == "prepare-sessions" else "base")
+                else:
+                    run_project(args.action, *args.command)
+                probe()
+        finally:
+            if pause:
+                lima("stop", "t3os", timeout=180)
+                if status() != "Stopped":
+                    sys.exit("Guest is not stopped.")
+        host_free()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (subprocess.SubprocessError, OSError) as error:
+        sys.exit(f"Guest command failed ({type(error).__name__}). Check dev/guest health and local state.")

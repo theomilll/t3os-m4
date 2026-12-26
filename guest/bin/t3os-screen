@@ -1,0 +1,81 @@
+#!/usr/bin/python3
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def screens(runtime=None, sockets=Path("/tmp/.X11-unix")):
+    runtime = runtime or Path("/run/user") / str(os.getuid())
+    for record in runtime.glob("t3os*/auth-[12]"):
+        try:
+            if record.resolve() != record or not record.is_file():
+                continue
+            auth = Path(record.read_text().strip())
+            if auth.parent != record.parent or auth.is_symlink() or not auth.is_file():
+                continue
+            number = 100 + int(record.name[-1])
+            if (sockets / f"X{number}").is_socket():
+                yield f"{number}-{record.stat().st_ctime_ns:x}", auth
+        except FileNotFoundError:
+            continue
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Watch a private guest screen or send one explicit input.")
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("list")
+    for name in ("watch", "key", "click", "text", "capture"):
+        action = actions.add_parser(name)
+        action.add_argument("id")
+        if name == "watch":
+            action.add_argument("--seconds", type=int, default=300)
+        if name == "key":
+            action.add_argument("keys")
+        if name == "click":
+            action.add_argument("x", type=int)
+            action.add_argument("y", type=int)
+    args = parser.parse_args()
+    active = dict(screens())
+    if args.action == "list":
+        for key in sorted(active):
+            print(key)
+        return
+    key = args.id
+    if args.action == "capture" and key in ("101", "102"):
+        key = next((k for k in active if k.startswith(key + "-")), "")
+    if key not in active:
+        parser.error("Screen closed or replaced. Run dev/guest screen list")
+    env = dict(os.environ, DISPLAY=":" + key.split("-")[0], XAUTHORITY=str(active[key]), MAGICK_THREAD_LIMIT="2")
+    if args.action in ("watch", "capture") and sys.stdout.isatty():
+        parser.error("Pipe the output to a viewer or a file")
+    if args.action == "watch":
+        if not 1 <= args.seconds <= 3600:
+            parser.error("Use 1 to 3600 seconds")
+        os.execve("/usr/bin/ffmpeg", ["ffmpeg", "-nostdin", "-v", "error", "-f", "x11grab", "-framerate", "10",
+                  "-video_size", "1440x900", "-i", env["DISPLAY"], "-an", "-t", str(args.seconds),
+                  "-filter_threads", "1", "-threads", "1",
+                  "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+                  "-f", "mpegts", "pipe:1"], env)
+    if args.action == "capture":
+        command = ["/usr/bin/import", "-window", "root", "-strip", "-depth", "8", "png:-"]
+    elif args.action == "key":
+        if not re.fullmatch(r"[A-Za-z0-9_+]{1,64}", args.keys):
+            parser.error("Expected one key or chord")
+        command = ["/usr/bin/xdotool", "key", "--", args.keys]
+    elif args.action == "click":
+        if not (0 <= args.x < 1440 and 0 <= args.y < 900):
+            parser.error("Point outside the guest screen")
+        command = ["/usr/bin/xdotool", "mousemove", str(args.x), str(args.y), "click", "1"]
+    else:
+        text = sys.stdin.read(513)
+        if not 0 < len(text) <= 512 or not text.isprintable():
+            parser.error("Pipe up to 512 printable characters without a newline")
+        command = ["/usr/bin/xdotool", "type", "--delay", "12", "--", text]
+    return subprocess.run(command, timeout=15, env=env).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

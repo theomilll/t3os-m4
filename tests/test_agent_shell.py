@@ -11,6 +11,15 @@ HOOK = "/usr/local/lib/t3os/agent-shell.sh"
 
 
 class AgentShellTests(unittest.TestCase):
+    def test_guest_shell_can_find_playwright_after_environment_filtering(self):
+        env = dict(T3OS_SPACES="/tmp/fixture", T3OS_GUEST_ROOT="/app/releases/current",
+                   BASH_ENV=str(ROOT / HOOK[1:]), PATH="/usr/bin:/bin")
+        result = subprocess.check_output(["bash", "-eu", "-c", 'echo "$NODE_PATH"; echo "$PATH"'],
+                                         env=env, text=True, stdin=subprocess.DEVNULL)
+        modules, path = result.splitlines()
+        self.assertEqual(modules, "/app/node_modules")
+        self.assertIn(modules + "/.bin", path.split(":"))
+
     def test_shell_follows_screen_without_replacing_user_environment(self):
         settings = json.loads((ROOT / "etc/claude-code/managed-settings.json").read_text())
         self.assertNotIn("CLAUDE_ENV_FILE", settings["env"])

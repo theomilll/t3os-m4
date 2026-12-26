@@ -1,11 +1,30 @@
 # T3 OS for the M4 Mac mini
 
-**Work in progress.** This unofficial port aims to make [T3 OS](https://github.com/pingdotgg/t3os)
-usable on the M4 Mac mini. There is no working Mac installer or boot image yet.
+This unofficial [T3 OS](https://github.com/pingdotgg/t3os) port runs the agent
+environment in an Ubuntu Server 26.04 ARM64 VM on Apple Silicon. The guest
+runs T3 Code, Codex, Claude Code and native development tools. You can
+detach a terminal, reconnect to the same job and watch two private desktops.
+WebKit works out of the box. Chrome and Playwright are optional.
 
-The first goal is to run the agent environment inside an existing Ubuntu Server 26.04
-ARM64 virtual machine. Native boot on Apple Silicon is a separate, later milestone.
-[Gravity Linux](https://github.com/GravityLinux/installer) is a reference for that work.
+**VM only.** There is no native Mac installer or boot image. Keep macOS
+running. The [Gravity Linux research](docs/gravity-integration.md) is separate.
+
+Start with the [guest setup and tests](docs/guest-setup.md). In a prepared checkout, use these commands.
+
+```sh
+dev/guest health
+dev/guest run t3os doctor
+dev/guest shell
+```
+
+Use `dev/guest workspace start demo --desktop` for a session you can return to.
+Attach with `dev/guest workspace attach demo`. Press Ctrl+B, then D to detach.
+Run `dev/guest screen list` and `dev/guest capture 101` to inspect the first display.
+Close with `dev/guest workspace close demo`. Files stay in the guest.
+Run `dev/guest verify --stop` to test the installed revision and pause the VM.
+
+See [dependencies](docs/arm64-dependencies.md) and [compatibility](docs/arm64-compatibility.md)
+for the tested scope. Use test projects only. No provider login is needed.
 
 The port starts from [v0.0.4](https://github.com/pingdotgg/t3os/commit/dcbf1566c10c0ebd4874b773055e65405cc8fd53).
 The [MIT license](LICENSE) and original attribution apply. See [Contributing](CONTRIBUTING.md)

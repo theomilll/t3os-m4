@@ -36,8 +36,8 @@ release (NEW), and the commands that put both in a Git checkout.
 A service or timer that somebody turned off is also a local change. Leave it off. Do not
 touch files that the release did not change.
 
-Outside `stick/root`, only `bin/t3os-doctor` (`/usr/local/bin/t3os-doctor`) and
-`stick/install-linux-user.sh` (`/usr/local/share/t3os/`) are on the PC. The other scripts
+Outside `stick/root`, update `bin/t3os-doctor` in `/usr/local/bin/` and keep
+`stick/install-linux-user.sh` and `stick/jq-plan.sh` together in `/usr/local/share/t3os/`. The other scripts
 run once, at the install. They matter only when the release notes say so.
 
 **If OLD is unknown,** or Git does not have it, find out what each file is. Run

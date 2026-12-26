@@ -721,7 +721,52 @@ def parse(argv: List[str]) -> argparse.Namespace:
     return args
 
 
+def guest(root: Path, argv: List[str]) -> int:
+    command = argv[0] if argv else ""
+    if not root.is_absolute():
+        raise Stop("Set T3OS_GUEST_ROOT to the installed guest directory.")
+    if command == "doctor":
+        doctor = str(root / "bin/t3os-doctor")
+        os.execv(doctor, [doctor, *argv[1:]])
+    if argv == ["info"]:
+        commit = first_line(str(root / "COMMIT"), r"\A([0-9a-f]{40})\s*\Z")
+        if not commit:
+            raise Stop("Missing or invalid guest commit. Run dev/guest sync on the host.")
+        release = first_line("/etc/os-release", r'^PRETTY_NAME="?([^"\n]+)"?$')
+        system = os.uname()
+        print(f"T3 OS guest, commit {commit}")
+        print(f"{release or 'Unknown distribution'} ({system.sysname} {system.machine})")
+        print("Run t3os doctor for checks or t3os guide for help.")
+    elif command == "guide" and len(argv) <= 2:
+        text = (root / "GUIDE.md").read_text(errors="replace").strip()
+        if not text:
+            raise Stop("The guest guide is empty. Run dev/guest sync on the host.")
+        if len(argv) == 2:
+            text = section(text, argv[1])
+            if not text:
+                raise Stop("No matching guest topic. Run t3os guide to see all sections.")
+        print(text)
+    elif command == "update":
+        if argv == ["update", "--notice"]:
+            return 0
+        print("Run dev/guest sync on the host to update this guest.")
+        return 0 if argv[1:] in ([], ["show"]) else 1
+    elif command == "feedback":
+        raise Stop("External feedback is disabled in the guest.")
+    else:
+        print("Usage: t3os info | guide [topic] | doctor [--json | --share] | update")
+        return 0 if argv in ([], ["-h"], ["--help"]) else 2
+    return 0
+
+
 def main() -> int:
+    if "T3OS_GUEST_ROOT" in os.environ:
+        try:
+            return guest(Path(os.environ["T3OS_GUEST_ROOT"]), sys.argv[1:])
+        except (Stop, OSError) as error:
+            print(error if isinstance(error, Stop) else "Guest files unavailable. Run dev/guest sync on the host.",
+                  file=sys.stderr)
+            return 1
     if sys.argv[1:2] == ["doctor"]:
         os.execv(str(DOCTOR), [str(DOCTOR), *sys.argv[2:]])
     args = parse(sys.argv[1:])
